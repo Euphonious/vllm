@@ -1113,6 +1113,55 @@ class GPUModelRunner(
             self.async_output_copy_stream = stream
         return stream
 
+    def _hisparse_host_resident_layers(self) -> set[str]:
+        if self.vllm_config.attention_config.hisparse_config is None:
+            return set()
+        return {
+            name
+            for name, layer in self.compilation_config.static_forward_context.items()
+            if getattr(
+                getattr(layer, "impl", None),
+                "hisparse_coordinator",
+                None,
+            )
+            is not None
+        }
+
+    def _hisparse_invalidate_new_request_blocks(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> None:
+        if self.vllm_config.attention_config.hisparse_config is None:
+            return
+        block_ids: list[int] = []
+        for new_req in scheduler_output.scheduled_new_reqs:
+            block_ids.extend(new_req.block_ids[0])
+        for new_block_ids in scheduler_output.scheduled_cached_reqs.new_block_ids:
+            if new_block_ids is not None:
+                block_ids.extend(new_block_ids[0])
+        if not block_ids:
+            return
+        from vllm.v1.attention.backends.mla.hisparse import invalidate_blocks
+
+        invalidate_blocks(
+            self.compilation_config.static_forward_context,
+            block_ids,
+            self.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size,
+        )
+
+    def _hisparse_reset_batch_rows(self, row_ids: list[int]) -> None:
+        if self.vllm_config.attention_config.hisparse_config is None:
+            return
+        from vllm.v1.attention.backends.mla.hisparse import reset_rows
+
+        reset_rows(self.compilation_config.static_forward_context, row_ids)
+
+    def _hisparse_set_num_real_reqs(self, num_reqs: int) -> None:
+        if self.vllm_config.attention_config.hisparse_config is None:
+            return
+        from vllm.v1.attention.backends.mla.hisparse import set_num_real_reqs
+
+        set_num_real_reqs(num_reqs)
+
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Callable | None:
         """Update the cached states and the persistent batch with the scheduler
         output.
@@ -1130,6 +1179,7 @@ class GPUModelRunner(
         self.late_interaction_runner.on_requests_finished(
             scheduler_output.finished_req_ids
         )
+        self._hisparse_invalidate_new_request_blocks(scheduler_output)
         # Remove the finished requests from the persistent batch.
         # NOTE(woosuk): There could be an edge case where finished_req_ids and
         # scheduled_req_ids overlap. This happens when a request is aborted and
@@ -1434,6 +1484,13 @@ class GPUModelRunner(
         self.input_batch.condense()
         # Allow attention backend to reorder the batch, potentially
         self._may_reorder_batch(scheduler_output)
+        if reqs_to_add:
+            self._hisparse_reset_batch_rows(
+                [
+                    self.input_batch.req_id_to_index[request.req_id]
+                    for request in reqs_to_add
+                ]
+            )
         # Refresh batch metadata with any pending updates.
         self.input_batch.refresh_metadata()
 
@@ -4205,6 +4262,8 @@ class GPUModelRunner(
             self.model_config.is_encoder_decoder and num_encoder_reqs > 0
         )
 
+        self._hisparse_set_num_real_reqs(num_reqs)
+
         # Run the model.
         # Use persistent buffers for CUDA graphs.
         # When spec decode is enabled, defer connector finalization
@@ -6217,10 +6276,12 @@ class GPUModelRunner(
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
         from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
+        from vllm.v1.attention.backends.mla.hisparse import release_pinned_state
         from vllm.v1.worker.workspace import reset_workspace_manager
 
         # Calls torch.accelerator.synchronize()
         self._cleanup_profiling_kv_cache()
+        release_pinned_state()
         self.compilation_config.static_forward_context.clear()
         self.model = None  # type: ignore[assignment]
         _ROPE_DICT.clear()
@@ -6860,13 +6921,31 @@ class GPUModelRunner(
             dict[str, torch.Tensor]: A map between layer names to their
             corresponding memory buffer for KV cache.
         """
+        host_layers = self._hisparse_host_resident_layers()
+        host_bytes = 0
         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
-            tensor = torch.zeros(
-                kv_cache_tensor.size, dtype=torch.int8, device=self.device
-            )
+            if host_layers and all(
+                layer_name in host_layers for layer_name in kv_cache_tensor.shared_by
+            ):
+                tensor = torch.empty(
+                    kv_cache_tensor.size,
+                    dtype=torch.int8,
+                    device="cpu",
+                    pin_memory=is_pin_memory_available(),
+                )
+                host_bytes += kv_cache_tensor.size
+            else:
+                tensor = torch.zeros(
+                    kv_cache_tensor.size, dtype=torch.int8, device=self.device
+                )
             for layer_name in kv_cache_tensor.shared_by:
                 kv_cache_raw_tensors[layer_name] = tensor
+        if host_bytes:
+            logger.info(
+                "HiSparse allocated %.1f GiB of host-resident MLA KV.",
+                host_bytes / 2**30,
+            )
 
         layer_names = set()
         for group in kv_cache_config.kv_cache_groups:

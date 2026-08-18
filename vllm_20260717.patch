@@ -1,0 +1,3043 @@
+diff --git a/tests/models/test_deepseek_v2_index_cache.py b/tests/models/test_deepseek_v2_index_cache.py
+new file mode 100644
+index 000000000..c67870e41
+--- /dev/null
++++ b/tests/models/test_deepseek_v2_index_cache.py
+@@ -0,0 +1,55 @@
++# SPDX-License-Identifier: Apache-2.0
++
++from types import SimpleNamespace
++
++from vllm.model_executor.models.deepseek_v2 import _should_skip_indexer_topk
++
++
++def test_glm52_indexer_types_for_ten_layer_truncation():
++    config = SimpleNamespace(
++        indexer_types=[
++            "full",
++            "full",
++            "full",
++            "shared",
++            "shared",
++            "shared",
++            "full",
++            "shared",
++            "shared",
++            "shared",
++        ]
++    )
++    assert [_should_skip_indexer_topk(config, layer_id) for layer_id in range(10)] == [
++        False,
++        False,
++        False,
++        True,
++        True,
++        True,
++        False,
++        True,
++        True,
++        True,
++    ]
++
++
++def test_glm52_frequency_and_offset_match_official_pattern():
++    config = SimpleNamespace(
++        indexer_types=None,
++        index_topk_pattern=None,
++        index_topk_freq=4,
++        index_skip_topk_offset=3,
++    )
++    assert [_should_skip_indexer_topk(config, layer_id) for layer_id in range(10)] == [
++        False,
++        False,
++        False,
++        True,
++        True,
++        True,
++        False,
++        True,
++        True,
++        True,
++    ]
+diff --git a/tests/v1/attention/test_hisparse_python.py b/tests/v1/attention/test_hisparse_python.py
+new file mode 100644
+index 000000000..c5b772478
+--- /dev/null
++++ b/tests/v1/attention/test_hisparse_python.py
+@@ -0,0 +1,246 @@
++# SPDX-License-Identifier: Apache-2.0
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from vllm.v1.attention.backends.mla.hisparse import (
++    HiSparseConfig,
++    HiSparseCoordinator,
++    get_hisparse_group_leader,
++    is_hisparse_decode_batch,
++    release_pinned_state,
++    set_hisparse_group_leader,
++)
++
++
++@pytest.fixture(autouse=True)
++def clean_hisparse_state():
++    release_pinned_state()
++    yield
++    release_pinned_state()
++
++
++def make_config(top_k: int = 4):
++    return SimpleNamespace(
++        attention_config=SimpleNamespace(
++            hisparse_config={
++                "host_pool_gib": 1.0,
++                "device_buffer_size": 8,
++            }
++        ),
++        model_config=SimpleNamespace(
++            hf_config=SimpleNamespace(index_topk=top_k),
++            get_num_layers=lambda parallel_config: 2,
++        ),
++        parallel_config=None,
++        scheduler_config=SimpleNamespace(max_num_seqs=2),
++    )
++
++
++def make_coordinator(*, top_k: int = 4, buffer_size: int = 8):
++    return HiSparseCoordinator(
++        config=HiSparseConfig(
++            top_k=top_k,
++            device_buffer_size=buffer_size,
++            host_pool_gib=1.0,
++        ),
++        max_num_reqs=2,
++        row_width=4,
++        kv_dtype=torch.float32,
++        device="cpu",
++    )
++
++
++def test_hisparse_config_validation():
++    config = make_config()
++    parsed = HiSparseConfig.from_vllm_config(config, model_top_k=4)
++    assert parsed == HiSparseConfig(
++        top_k=4,
++        device_buffer_size=8,
++        host_pool_gib=1.0,
++    )
++
++    config.attention_config.hisparse_config = {"device_buffer_size": 8}
++    with pytest.raises(ValueError, match="host_pool_gib"):
++        HiSparseConfig.from_vllm_config(config, model_top_k=4)
++
++    config.attention_config.hisparse_config = {
++        "host_pool_gib": float("nan"),
++        "device_buffer_size": 8,
++    }
++    with pytest.raises(ValueError, match="finite and positive"):
++        HiSparseConfig.from_vllm_config(config, model_top_k=4)
++
++    config.attention_config.hisparse_config = {
++        "host_pool_gib": 1,
++        "device_buffer_size": 3,
++    }
++    with pytest.raises(ValueError, match="at least"):
++        HiSparseConfig.from_vllm_config(config, model_top_k=4)
++
++    config.attention_config.hisparse_config = {
++        "host_pool_gib": 1,
++        "device_buffer_size": 32767,
++    }
++    with pytest.raises(ValueError, match="int16"):
++        HiSparseConfig.from_vllm_config(config, model_top_k=4)
++
++
++def test_hisparse_decode_batch_detection():
++    assert is_hisparse_decode_batch(max_query_len=1, num_reqs=2, num_actual_tokens=2)
++    assert not is_hisparse_decode_batch(
++        max_query_len=2, num_reqs=2, num_actual_tokens=4
++    )
++    assert not is_hisparse_decode_batch(
++        max_query_len=1, num_reqs=2, num_actual_tokens=3
++    )
++
++
++def test_python_swap_in_hit_miss_newest_and_invalidation():
++    block_size = 2
++    pool = torch.arange(8 * block_size * 4, dtype=torch.float32).view(8, block_size, 4)
++    flat_pool = pool.view(-1, 4)
++    coordinator = make_coordinator(top_k=4, buffer_size=4)
++
++    block_table = torch.tensor([[2, 0, 3]], dtype=torch.int32)
++    req_ids = torch.tensor([0], dtype=torch.int32)
++    newest_global = 3 * block_size
++    slot_mapping = torch.tensor([newest_global], dtype=torch.int64)
++    coordinator.write_raw_rows(
++        flat_pool[newest_global].view(1, -1),
++        pool,
++        slot_mapping,
++        reserve_newest=True,
++    )
++
++    topk = torch.tensor([[0, 3, 4, -1]], dtype=torch.int32)
++    hot_cache, hot_indices = coordinator.swap_in(
++        kv_cache=pool,
++        req_id_per_token=req_ids,
++        block_table=block_table,
++        topk_indices=topk,
++        block_size=block_size,
++        slot_mapping=slot_mapping,
++    )
++    assert hot_indices[0, 3].item() == -1
++    assert hot_indices[0, 2].item() == coordinator.config.device_buffer_size
++
++    expected_global = torch.tensor([4, 1], dtype=torch.long)
++    actual_rows = hot_cache.view(-1, 4)[hot_indices[0, :2].long()]
++    torch.testing.assert_close(actual_rows, flat_pool[expected_global])
++
++    old_state = coordinator.device_global_indices.clone()
++    _, second_indices = coordinator.swap_in(
++        kv_cache=pool,
++        req_id_per_token=req_ids,
++        block_table=block_table,
++        topk_indices=topk,
++        block_size=block_size,
++        slot_mapping=slot_mapping,
++    )
++    torch.testing.assert_close(second_indices, hot_indices)
++    torch.testing.assert_close(coordinator.device_global_indices, old_state)
++
++    flat_pool[4].add_(1000)
++    coordinator.invalidate_slots(torch.tensor([4]))
++    _, refreshed = coordinator.swap_in(
++        kv_cache=pool,
++        req_id_per_token=req_ids,
++        block_table=block_table,
++        topk_indices=torch.tensor([[0, -1, -1, -1]], dtype=torch.int32),
++        block_size=block_size,
++        slot_mapping=slot_mapping,
++    )
++    torch.testing.assert_close(
++        coordinator.hot_cache[refreshed[0, 0].long()], flat_pool[4]
++    )
++
++
++def test_python_plan_replay_gathers_layer_specific_rows():
++    block_size = 2
++    pool_a = torch.arange(8 * block_size * 4, dtype=torch.float32).view(
++        8, block_size, 4
++    )
++    pool_b = pool_a + 10000
++    producer = make_coordinator(top_k=4, buffer_size=8)
++    shared = make_coordinator(top_k=4, buffer_size=8)
++    shared.join_group(producer)
++
++    block_table = torch.tensor([[1, 3], [2, 0]], dtype=torch.int32)
++    req_ids = torch.tensor([0, 1], dtype=torch.int32)
++    topk = torch.tensor([[0, 1, 3, -1], [0, 2, 3, -1]], dtype=torch.int32)
++
++    hot_a, indices_a = producer.swap_in(
++        kv_cache=pool_a,
++        req_id_per_token=req_ids,
++        block_table=block_table,
++        topk_indices=topk,
++        block_size=block_size,
++        slot_mapping=None,
++        produce_plan=True,
++    )
++    hot_b, indices_b = shared.apply_plan(
++        kv_cache=pool_b,
++        block_size=block_size,
++        num_tokens=2,
++    )
++    torch.testing.assert_close(indices_a, indices_b)
++
++    valid = indices_a >= 0
++    torch.testing.assert_close(
++        hot_b.view(-1, 4)[indices_b[valid].long()],
++        hot_a.view(-1, 4)[indices_a[valid].long()] + 10000,
++    )
++
++
++def test_duplicate_topk_reuses_one_hot_slot():
++    coordinator = make_coordinator(top_k=4, buffer_size=4)
++    pool = torch.arange(8 * 2 * 4, dtype=torch.float32).view(8, 2, 4)
++    _, hot_indices = coordinator.swap_in(
++        kv_cache=pool,
++        req_id_per_token=torch.tensor([0], dtype=torch.int32),
++        block_table=torch.tensor([[1, 3]], dtype=torch.int32),
++        topk_indices=torch.tensor([[0, 0, 1, -1]], dtype=torch.int32),
++        block_size=2,
++        slot_mapping=None,
++    )
++    assert hot_indices[0, 0].item() == hot_indices[0, 1].item()
++    assert (coordinator.device_global_indices[0] == 2).sum().item() == 1
++
++
++def test_release_clears_group_leader_registry():
++    leader = object()
++    set_hisparse_group_leader("test", leader)
++    assert get_hisparse_group_leader("test") is leader
++    release_pinned_state()
++    assert get_hisparse_group_leader("test") is None
++
++
++def test_prefill_write_is_not_truncated_to_max_num_reqs():
++    coordinator = make_coordinator(top_k=4, buffer_size=8)
++    pool = torch.zeros(8, 2, 4)
++    rows = torch.arange(5 * 4, dtype=torch.float32).view(5, 4)
++    coordinator.write_raw_rows(
++        rows,
++        pool,
++        torch.arange(5, dtype=torch.int64),
++        reserve_newest=False,
++    )
++    torch.testing.assert_close(pool.view(-1, 4)[:5], rows)
++
++
++def test_out_of_range_global_slot_is_masked_without_cache_ownership():
++    coordinator = make_coordinator(top_k=4, buffer_size=4)
++    pool = torch.zeros(2, 2, 4)
++    _, hot_indices = coordinator.swap_in(
++        kv_cache=pool,
++        req_id_per_token=torch.tensor([0], dtype=torch.int32),
++        block_table=torch.tensor([[99]], dtype=torch.int32),
++        topk_indices=torch.tensor([[0, -1, -1, -1]], dtype=torch.int32),
++        block_size=2,
++        slot_mapping=None,
++    )
++    assert hot_indices[0, 0].item() == -1
++    assert torch.all(coordinator.device_global_indices == -1)
+diff --git a/tests/v1/kv_connector/unit/test_hisparse_nixl_state.py b/tests/v1/kv_connector/unit/test_hisparse_nixl_state.py
+new file mode 100644
+index 000000000..5950bdb7b
+--- /dev/null
++++ b/tests/v1/kv_connector/unit/test_hisparse_nixl_state.py
+@@ -0,0 +1,154 @@
++# SPDX-License-Identifier: Apache-2.0
++
++import queue
++import threading
++from collections import defaultdict
++from types import SimpleNamespace
++
++import numpy as np
++
++from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
++    NixlConnectorWorker,
++)
++
++
++class FakeStats:
++    def __init__(self):
++        self.failed = 0
++        self.notifications = 0
++        self.completed = 0
++
++    def record_failed_transfer(self):
++        self.failed += 1
++
++    def record_failed_notification(self):
++        self.notifications += 1
++
++    def record_transfer(self, telemetry):
++        self.completed += 1
++
++
++class FakeNixlWrapper:
++    def __init__(self):
++        self.next_handle = 100
++        self.prepared = []
++        self.transferred = []
++        self.released = []
++        self.states = {}
++        self.notifications = []
++
++    def make_prepped_xfer(
++        self,
++        operation,
++        local_handle,
++        local_ids,
++        remote_handle,
++        remote_ids,
++        notif_msg=None,
++    ):
++        handle = self.next_handle
++        self.next_handle += 1
++        self.prepared.append(
++            (
++                operation,
++                local_handle,
++                np.asarray(local_ids).tolist(),
++                remote_handle,
++                np.asarray(remote_ids).tolist(),
++                notif_msg,
++            )
++        )
++        return handle
++
++    def transfer(self, handle):
++        self.transferred.append(handle)
++
++    def check_xfer_state(self, handle):
++        return self.states[handle]
++
++    def get_xfer_telemetry(self, handle):
++        return {}
++
++    def release_xfer_handle(self, handle):
++        self.released.append(handle)
++
++    def send_notif(self, agent_name, notif_msg):
++        self.notifications.append((agent_name, notif_msg))
++
++
++def make_worker():
++    worker = object.__new__(NixlConnectorWorker)
++    worker.nixl_wrapper = FakeNixlWrapper()
++    worker.xfer_stats = FakeStats()
++    worker._recving_transfers = defaultdict(list)
++    worker._pending_recv_notifs = {}
++    worker._failed_recv_pending = set()
++    worker._failed_recv_reported = set()
++    worker._failed_recv_lock = threading.Lock()
++    worker._failed_recv_reqs = queue.Queue()
++    worker._invalid_block_ids = queue.Queue()
++    worker._recving_metadata = {}
++    worker._is_hma_required = False
++    worker._log_failure = lambda **kwargs: None
++    return worker
++
++
++def test_mixed_read_splits_dram_and_device_descriptors():
++    worker = make_worker()
++    worker._desc_is_dram_by_block_size = {64: np.array([True, True, False, False])}
++    worker._desc_pos_by_block_size = {64: np.array([0, 1, 0, 1])}
++    worker._dram_src_handles_by_block_size = {64: 10}
++
++    worker._read_blocks_mixed(
++        request_id="req",
++        local_block_size_key=64,
++        local_device_handle=20,
++        remote_xfer_side_handle=30,
++        local_block_descs_ids=np.array([0, 2, 1, 3]),
++        remote_block_descs_ids=np.array([10, 12, 11, 13]),
++        notif_agent="producer",
++        notif_id=b"done",
++    )
++
++    assert worker.nixl_wrapper.prepared == [
++        ("READ", 10, [0, 1], 30, [10, 11], None),
++        ("READ", 20, [0, 1], 30, [12, 13], None),
++    ]
++    assert worker.nixl_wrapper.transferred == [100, 101]
++    assert worker._recving_transfers["req"] == [100, 101]
++    assert worker._pending_recv_notifs["req"] == [("producer", b"done")]
++
++
++def test_split_read_notifies_only_after_all_handles_finish():
++    worker = make_worker()
++    worker._recving_transfers["req"] = [1, 2]
++    worker._pending_recv_notifs["req"] = [("producer", b"done")]
++    worker.nixl_wrapper.states = {1: "DONE", 2: "DONE"}
++
++    done = worker._pop_done_transfers(worker._recving_transfers)
++
++    assert done == {"req"}
++    assert worker.nixl_wrapper.notifications == [("producer", b"done")]
++    assert worker.nixl_wrapper.released == [1, 2]
++    assert worker.xfer_stats.completed == 2
++
++
++def test_split_read_failure_waits_for_live_sibling_before_reporting():
++    worker = make_worker()
++    worker._recving_transfers["req"] = [1, 2]
++    worker._pending_recv_notifs["req"] = [("producer", b"done")]
++    worker._recving_metadata["req"] = SimpleNamespace(local_block_ids=[[7, 8]])
++    worker.nixl_wrapper.states = {1: "ERR", 2: "PROC"}
++
++    done = worker._pop_done_transfers(worker._recving_transfers)
++    assert done == set()
++    assert worker._recving_transfers["req"] == [2]
++    assert worker._failed_recv_reqs.empty()
++    assert worker._invalid_block_ids.empty()
++
++    worker.nixl_wrapper.states[2] = "DONE"
++    done = worker._pop_done_transfers(worker._recving_transfers)
++    assert done == set()
++    assert worker._failed_recv_reqs.get_nowait() == "req"
++    assert worker._invalid_block_ids.get_nowait() == {7, 8}
++    assert worker.nixl_wrapper.notifications == []
+diff --git a/vllm/config/attention.py b/vllm/config/attention.py
+index 52ce9f102..5f03e550f 100644
+--- a/vllm/config/attention.py
++++ b/vllm/config/attention.py
+@@ -50,6 +50,11 @@ class AttentionConfig:
+     use_fp4_indexer_cache: bool = False
+     """If set, use fp4 indexer cache for dsv32 family model (not support yet)"""
+ 
++    hisparse_config: dict[str, Any] | None = None
++    """Enable host-resident sparse-MLA KV with per-request device hot buffers.
++    ``host_pool_gib`` is required and is the per-rank host budget;
++    ``device_buffer_size`` defaults to twice the model's ``index_topk``."""
++
+     use_non_causal: bool = False
+     """Whether to use non-causal (bidirectional) attention."""
+ 
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index f009dd6f1..6a9266ab6 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1115,6 +1115,73 @@ class VllmConfig:
+                 "optimization level defaults."
+             )
+ 
++        if (
++            self.attention_config is not None
++            and self.attention_config.hisparse_config is not None
++        ):
++            if self.model_config is None or not hasattr(
++                self.model_config.hf_config, "index_topk"
++            ):
++                raise ValueError(
++                    "HiSparse is only supported for sparse-MLA/DSA models "
++                    "with index_topk."
++                )
++
++            from vllm.v1.attention.backends.mla.hisparse import (
++                HiSparseConfig,
++                uses_hisparse_python_fallback,
++            )
++
++            # Parse once during config construction so bad sizes fail before
++            # model weights or a large host pool are allocated.
++            HiSparseConfig.from_vllm_config(
++                self, self.model_config.hf_config.index_topk
++            )
++            if getattr(self.model_config.hf_config, "compress_ratios", None):
++                raise ValueError(
++                    "HiSparse does not support compressed DeepSeek-V4 caches."
++                )
++            if getattr(self.parallel_config, "use_ubatching", False):
++                raise ValueError(
++                    "HiSparse does not support DBO/ubatching because "
++                    "micro-batches would mutate the same hot-buffer rows."
++                )
++            if self.speculative_config is not None:
++                raise ValueError(
++                    "HiSparse does not support speculative decoding in this backport."
++                )
++            if (
++                self.kv_transfer_config is None
++                or not self.kv_transfer_config.is_kv_consumer
++            ):
++                logger.warning(
++                    "HiSparse is enabled without a kv_consumer connector. "
++                    "Local prefill remains correct but stages context from "
++                    "host memory and is substantially slower than GPU/NPU KV."
++                )
++            if self.kv_transfer_config is not None:
++                cross_layers = self.kv_transfer_config.kv_connector_extra_config.get(
++                    "enable_cross_layers_blocks", False
++                )
++                if str(cross_layers).lower() in ("1", "true", "yes"):
++                    raise ValueError(
++                        "HiSparse is incompatible with "
++                        "enable_cross_layers_blocks because host MLA and "
++                        "device indexer regions require separate tensors."
++                    )
++
++            # The PyTorch fallback performs CPU control flow and host/device
++            # copies. Unlike the native PR kernels it cannot be captured by a
++            # CUDA/ACL graph, so fail safe by selecting eager execution.
++            if uses_hisparse_python_fallback():
++                if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
++                    logger.warning(
++                        "HiSparse native kernels are unavailable; using the "
++                        "correctness-first PyTorch fallback and disabling "
++                        "CUDA/ACL graph capture."
++                    )
++                self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
++
+         if (
+             self.compilation_config.cudagraph_mode.requires_piecewise_compilation()
+             and self.compilation_config.mode != CompilationMode.VLLM_COMPILE
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/connector.py
+index 774d1b3a8..c1dcdb948 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/connector.py
+@@ -291,6 +291,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
+             return None
+         return self.connector_worker.get_kv_connector_stats()
+ 
++    def shutdown(self) -> None:
++        if self.connector_worker is not None:
++            self.connector_worker.shutdown()
++
+     @classmethod
+     def build_kv_connector_stats(
+         cls, data: dict[str, Any] | None = None
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py
+index bdb6405d4..cd722723d 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py
+@@ -19,6 +19,7 @@ import threading
+ import time
+ from collections import defaultdict
+ from collections.abc import Callable
++from contextlib import suppress
+ from dataclasses import dataclass
+ from typing import Any, Literal, TypeVar
+ 
+@@ -382,15 +383,16 @@ class KVTransferThread(threading.Thread):
+     def run(self):
+         self.ready_event.set()
+         while True:
++            request_data = self.request_queue.get()
+             try:
+-                request_data = self.request_queue.get()
+                 if request_data is None:
+                     logger.warning("Received a None request!")
+-                    self.request_queue.task_done()
+                     continue
+                 self._handle_request(request_data)
+             except Exception as e:
+                 logger.error("Error in %s: %s", self.name, e)
++            finally:
++                self.request_queue.task_done()
+ 
+     def _handle_request(self, req_meta: Any):
+         pass
+@@ -501,6 +503,15 @@ class KVCacheStoreSendingThread(KVTransferThread):
+         return True
+ 
+     def _handle_request(self, req_meta: ReqMeta):
++        req_id = req_meta.req_id
++        if req_id not in self.stored_requests:
++            return
++        try:
++            self._handle_request_impl(req_meta)
++        finally:
++            self.dec_stored_request(req_id)
++
++    def _handle_request_impl(self, req_meta: ReqMeta):
+         # Cache hits are always a multiple of ``lcm_block_size`` tokens
+         lcm_block_size = self.coord.lcm_block_size
+         token_len = req_meta.token_len_chunk // lcm_block_size * lcm_block_size
+@@ -508,12 +519,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
+         req_id = req_meta.req_id
+         current_event = req_meta.current_event
+ 
+-        if req_id not in self.stored_requests:
+-            self.request_queue.task_done()
+-            return
+         if token_len == 0:
+-            self.dec_stored_request(req_id)
+-            self.request_queue.task_done()
+             return
+         if self._should_skip_request(req_id):
+             logger.debug(
+@@ -521,8 +527,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
+                 "is under pressure",
+                 req_id,
+             )
+-            self.dec_stored_request(req_id)
+-            self.request_queue.task_done()
+             return
+ 
+         # Within each lcm region only per-spec relevant chunks are loaded
+@@ -690,9 +694,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
+         if self.enable_kv_event and stored_events:
+             self.update_kv_event(stored_events)
+ 
+-        self.dec_stored_request(req_id)
+-        self.request_queue.task_done()
+-
+ 
+ class KVCacheStoreRecvingThread(KVTransferThread):
+     """Background thread for loading KV cache blocks from the store."""
+@@ -812,7 +813,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
+                         self.disk_offload_buffer_budget_bytes,
+                     )
+                     self.set_finished_request(req_id)
+-                    self.request_queue.task_done()
+                     return
+                 load_batches = []
+                 block_id_offset = 0
+@@ -890,7 +890,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
+             )
+ 
+         self.set_finished_request(req_id)
+-        self.request_queue.task_done()
+ 
+ 
+ # ============================================================
+@@ -938,6 +937,9 @@ class MooncakeStoreWorker:
+             "load_async", True
+         )
+         self.cache_config = vllm_config.cache_config
++        self._hisparse_enabled = (
++            vllm_config.attention_config.hisparse_config is not None
++        )
+         self.original_block_size = self.cache_config.block_size
+         self.block_size, self.hash_block_size = resolve_kv_cache_block_sizes(
+             kv_cache_config, vllm_config
+@@ -1104,6 +1106,11 @@ class MooncakeStoreWorker:
+         existing stride-based logic in register_kv_caches() produces
+         the correct single-segment result (block_len = page_size * num_layers).
+         """
++        if self._hisparse_enabled:
++            raise ValueError(
++                "HiSparse is incompatible with cross-layer packed KV: MLA "
++                "rows live in host memory while indexer rows remain on device."
++            )
+         self.register_kv_caches({"__cross_layer__": kv_cache})
+ 
+     def register_kv_caches(
+@@ -1129,6 +1136,7 @@ class MooncakeStoreWorker:
+         seen_ptrs: set[int] = set()
+         addrs: list[int] = []
+         block_lens: list[int] = []
++        mem_kinds: list[str] = []
+ 
+         for value in kv_caches.values():
+             cache = _repr_tensor(value)
+@@ -1138,14 +1146,13 @@ class MooncakeStoreWorker:
+                 continue
+             seen_ptrs.add(base_addr)
+             region_len = cache_storage.nbytes()
++            mem_kind = "host" if cache.device.type == "cpu" else "device"
+ 
+             ret = self.store.register_buffer(base_addr, region_len)
+             if ret != 0:
+-                logger.error(
+-                    "register_buffer failed for addr %#x len %d: %d",
+-                    base_addr,
+-                    region_len,
+-                    ret,
++                raise RuntimeError(
++                    f"Mooncake register_buffer failed for addr "
++                    f"{base_addr:#x} len {region_len} ({mem_kind}): {ret}"
+                 )
+ 
+             # Detect layout via stride: a dim whose byte-stride exceeds
+@@ -1161,17 +1168,23 @@ class MooncakeStoreWorker:
+                 # Blocks-first layout (FlashInfer / MLA): one segment.
+                 addrs.append(base_addr)
+                 block_lens.append(page_size_bytes)
++                mem_kinds.append(mem_kind)
+             else:
+                 # K/V-first layout (FlashAttn / ROCm): split segments.
+                 seg_stride = cache.stride(outer_dims[0]) * el
+                 for idx in range(cache.shape[outer_dims[0]]):
+                     addrs.append(base_addr + idx * seg_stride)
+                     block_lens.append(seg_stride // self.num_blocks)
++                    mem_kinds.append(mem_kind)
+ 
++        num_host = sum(kind == "host" for kind in mem_kinds)
+         logger.info(
+-            "Registered KV caches: num_groups=%d, num_segments=%d, num_blocks=%d",
++            "Registered KV caches: num_groups=%d, num_segments=%d "
++            "(host=%d, device=%d), num_blocks=%d",
+             len(self.token_dbs),
+             len(addrs),
++            num_host,
++            len(addrs) - num_host,
+             self.num_blocks,
+         )
+ 
+@@ -1417,6 +1430,37 @@ class MooncakeStoreWorker:
+             return self.kv_send_thread.get_kv_events()
+         return []
+ 
++    def close(self) -> None:
++        """Drain queued transfers and close registered store buffers."""
++        store = getattr(self, "store", None)
++        if store is None:
++            return
++        self.store = None
++        deadline = time.monotonic() + 5.0
++        for thread in (self.kv_send_thread, self.kv_recv_thread):
++            if thread is None:
++                continue
++            while thread.request_queue.unfinished_tasks and time.monotonic() < deadline:
++                time.sleep(0.05)
++            if thread.request_queue.unfinished_tasks:
++                logger.warning(
++                    "Mooncake store %s still has %d in-flight requests at "
++                    "close; closing anyway.",
++                    thread.name,
++                    thread.request_queue.unfinished_tasks,
++                )
++        try:
++            store.close()
++        except Exception as exc:
++            logger.warning("Error closing MooncakeDistributedStore: %s", exc)
++
++    def __del__(self) -> None:
++        with suppress(Exception):
++            self.close()
++
++    def shutdown(self) -> None:
++        self.close()
++
+ 
+ # ============================================================
+ # Lookup Key Server
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/worker.py
+index ea8b46c28..06ec36607 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/worker.py
+@@ -365,6 +365,11 @@ class NixlConnectorWorker:
+         # Number of NIXL regions. Currently one region per cache
+         # (so 1 per layer for MLA, otherwise 2 per layer)
+         self.num_regions = 0
++        self.region_mem_types: list[str] = []
++        self._mixed_mem_types = False
++        self._desc_is_dram_by_block_size: dict[int, np.ndarray] = {}
++        self._desc_pos_by_block_size: dict[int, np.ndarray] = {}
++        self._dram_src_handles_by_block_size: dict[int, int] = {}
+ 
+         # nixl_prepped_dlist_handle.
+         self.src_xfer_handles_by_block_size: dict[int, int] = {}
+@@ -394,6 +399,10 @@ class NixlConnectorWorker:
+         # Uses Queue for thread-safe cross-thread coordination with the
+         # background handshake thread, matching the _ready_requests pattern.
+         self._failed_recv_reqs: queue.Queue[ReqId] = queue.Queue()
++        self._pending_recv_notifs: dict[ReqId, list[tuple[str, bytes]]] = {}
++        self._failed_recv_pending: set[ReqId] = set()
++        self._failed_recv_reported: set[ReqId] = set()
++        self._failed_recv_lock = threading.Lock()
+ 
+         # Handshake metadata of this worker for NIXL transfers.
+         self.xfer_handshake_metadata: NixlHandshakePayload | None = None
+@@ -828,6 +837,7 @@ class NixlConnectorWorker:
+         )
+ 
+         caches_data = []
++        region_mem_types: list[str] = []
+         # With hybrid allocator, layers can share a kv cache tensor
+         seen_base_addresses = []
+ 
+@@ -928,12 +938,18 @@ class NixlConnectorWorker:
+                     assert tensor_size_bytes == curr_tensor_size_bytes, (
+                         "All kv cache tensors must have the same size"
+                     )
+-                # Need to make sure the device ID is non-negative for NIXL,
+-                # Torch uses -1 to indicate CPU tensors.
+-                self.device_id = max(cache.get_device(), 0)
++                # HiSparse mixes host MLA and device indexer regions.
++                if cache.device.type == "cpu":
++                    mem_type = "DRAM"
++                    region_device_id = 0
++                else:
++                    mem_type = self.nixl_memory_type
++                    region_device_id = max(cache.get_device(), 0)
++                    self.device_id = region_device_id
+                 caches_data.append(
+-                    (base_addr, curr_tensor_size_bytes, self.device_id, "")
++                    (base_addr, curr_tensor_size_bytes, region_device_id, "")
+                 )
++                region_mem_types.append(mem_type)
+ 
+         logger.debug(
+             "Different block lengths collected: %s", set(self.block_len_per_layer)
+@@ -942,6 +958,7 @@ class NixlConnectorWorker:
+ 
+         self.kv_caches_base_addr[self.engine_id][self.tp_rank] = seen_base_addresses
+         self.num_regions = len(caches_data)
++        self.region_mem_types = region_mem_types
+ 
+         if self.transfer_topo.is_kv_layout_blocks_first:
+             # NOTE (NickLucche) When FlashInfer is used, memory is registered
+@@ -957,11 +974,33 @@ class NixlConnectorWorker:
+         # Total local FA descriptors (boundary between FA and mamba descs).
+         self.num_descs = self.num_regions * self.num_blocks
+ 
+-        descs = self.nixl_wrapper.get_reg_descs(caches_data, self.nixl_memory_type)
+-        logger.debug("Registering descs: %s", caches_data)
+-        self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+-        logger.debug("Done registering descs")
+-        self._registered_descs.append(descs)
++        self._mixed_mem_types = len(set(region_mem_types)) > 1
++        if self._mixed_mem_types:
++            if not self.use_mla or self._has_mamba:
++                raise ValueError(
++                    "Mixed DRAM/device NIXL registration is supported only "
++                    "for MLA models without Mamba layers."
++                )
++            if self.transfer_topo.is_kv_layout_blocks_first:
++                raise ValueError(
++                    "Mixed DRAM/device NIXL registration does not support "
++                    "blocks-first KV layouts."
++                )
++            for mem_type in sorted(set(region_mem_types)):
++                typed = [
++                    region
++                    for region, region_type in zip(caches_data, region_mem_types)
++                    if region_type == mem_type
++                ]
++                descs = self.nixl_wrapper.get_reg_descs(typed, mem_type)
++                self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
++                self._registered_descs.append(descs)
++        else:
++            descs = self.nixl_wrapper.get_reg_descs(caches_data, self.nixl_memory_type)
++            logger.debug("Registering descs: %s", caches_data)
++            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
++            logger.debug("Done registering descs")
++            self._registered_descs.append(descs)
+ 
+         self.device_kv_caches = kv_caches
+         self.dst_num_blocks[self.engine_id] = self.num_blocks
+@@ -1221,6 +1260,44 @@ class NixlConnectorWorker:
+                 self._build_mamba_local(local_base_addresses, block_size_ratio)
+             )
+ 
++        if self._mixed_mem_types:
++            assert len(blocks_data) % len(self.region_mem_types) == 0
++            blocks_per_region = len(blocks_data) // len(self.region_mem_types)
++            desc_is_dram = np.array(
++                [
++                    mem_type == "DRAM"
++                    for mem_type in self.region_mem_types
++                    for _ in range(blocks_per_region)
++                ],
++                dtype=bool,
++            )
++            desc_pos = np.empty(len(desc_is_dram), dtype=np.int64)
++            dram_idx = np.where(desc_is_dram)[0]
++            device_idx = np.where(~desc_is_dram)[0]
++            desc_pos[dram_idx] = np.arange(len(dram_idx), dtype=np.int64)
++            desc_pos[device_idx] = np.arange(len(device_idx), dtype=np.int64)
++            self._desc_is_dram_by_block_size[block_size] = desc_is_dram
++            self._desc_pos_by_block_size[block_size] = desc_pos
++            blocks_data = [
++                (addr, length, 0) if is_dram else (addr, length, dev)
++                for (addr, length, dev), is_dram in zip(
++                    blocks_data, desc_is_dram, strict=True
++                )
++            ]
++            dram_blocks = [blocks_data[i] for i in dram_idx]
++            device_blocks = [blocks_data[i] for i in device_idx]
++            dram_descs = self.nixl_wrapper.get_xfer_descs(dram_blocks, "DRAM")
++            self._dram_src_handles_by_block_size[block_size] = (
++                self.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", dram_descs)
++            )
++            device_descs = self.nixl_wrapper.get_xfer_descs(
++                device_blocks, self.nixl_memory_type
++            )
++            return (
++                self.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", device_descs),
++                blocks_data,
++            )
++
+         descs = self.nixl_wrapper.get_xfer_descs(blocks_data, self.nixl_memory_type)
+         # NIXL_INIT_AGENT to be used for preparations of local descs.
+         return self.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", descs), blocks_data
+@@ -1709,6 +1786,9 @@ class NixlConnectorWorker:
+             except queue.Empty:
+                 break
+ 
++        with self._failed_recv_lock:
++            self._failed_recv_reported.difference_update(failed_recv_reqs)
++
+         # Add failed requests to done_recving for scheduler tracking
+         # (blocks are already marked invalid, scheduler will handle recompute)
+         done_recving.update(failed_recv_reqs)
+@@ -1725,10 +1805,17 @@ class NixlConnectorWorker:
+ 
+         block_ids_for_blocksize_post_process = defaultdict(list)
+         block_ids_for_heterogeneous_attn_post_process = list[list[int]]()
++        late_duplicates: list[str] = []
+         for req_id in done_recving:
+             # clean up metadata for completed requests
+             meta = self._recving_metadata.pop(req_id, None)
+-            assert meta is not None, f"{req_id} not found in recving_metadata list"
++            if meta is None:
++                logger.debug(
++                    "Skipping late duplicate completion for request %s",
++                    req_id,
++                )
++                late_duplicates.append(req_id)
++                continue
+ 
+             # Skip KV sync and post-processing for failed requests
+             if req_id in failed_recv_reqs:
+@@ -1787,6 +1874,8 @@ class NixlConnectorWorker:
+             del self._reqs_to_send[req_id]
+             done_sending.add(req_id)
+ 
++        for req_id in late_duplicates:
++            done_recving.discard(req_id)
+         return done_sending, done_recving
+ 
+     def _get_new_notifs(self) -> set[str]:
+@@ -1886,49 +1975,79 @@ class NixlConnectorWorker:
+                         self.nixl_wrapper.release_xfer_handle(handle)
+                     elif xfer_state == "PROC":
+                         in_progress.append(handle)
+-                        continue
+                     else:
+                         self._log_failure(
+                             failure_type="transfer_failed",
+-                            msg="Marking blocks as invalid",
++                            msg="Deferring failure until all sibling READs "
++                            "are terminal",
+                             req_id=req_id,
+                             xfer_state=xfer_state,
+                         )
+-                        self._handle_failed_transfer(req_id, handle)
++                        self.nixl_wrapper.release_xfer_handle(handle)
++                        self.xfer_stats.record_failed_transfer()
++                        with self._failed_recv_lock:
++                            self._failed_recv_pending.add(req_id)
+                 except Exception as e:
+                     self._log_failure(
+                         failure_type="transfer_exception",
+-                        msg="Marking blocks as invalid",
++                        msg="Treating unpollable handle as terminal",
+                         req_id=req_id,
+                         error=e,
+                     )
+-                    self._handle_failed_transfer(req_id, handle)
++                    self.xfer_stats.record_failed_transfer()
++                    with self._failed_recv_lock:
++                        self._failed_recv_pending.add(req_id)
+ 
+-            if not in_progress:
+-                # Only report request as completed when all transfers are done.
+-                done_req_ids.add(req_id)
++            with self._failed_recv_lock:
++                if in_progress:
++                    transfers[req_id] = in_progress
++                    continue
+                 del transfers[req_id]
+-            else:
+-                transfers[req_id] = in_progress
++                failed = req_id in self._failed_recv_pending
++                self._failed_recv_pending.discard(req_id)
++            if failed:
++                self._report_failed_recv(req_id)
++                continue
++            done_req_ids.add(req_id)
++            self._send_pending_recv_notifs(req_id)
+         return done_req_ids
+ 
+-    def _handle_failed_transfer(self, req_id: str, handle: int | None):
+-        """
+-        Handle a failed transfer by marking all (logical) blocks as invalid and
+-        recording the failure.
++    def _send_pending_recv_notifs(self, req_id: str) -> None:
++        for agent_name, notif_id in self._pending_recv_notifs.pop(req_id, []):
++            try:
++                self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
++            except Exception as e:
++                self._log_failure(
++                    failure_type="notification_failed",
++                    msg="P worker blocks will be freed after timeout.",
++                    req_id=req_id,
++                    error=e,
++                    remote_agent_name=agent_name,
++                )
++                self.xfer_stats.record_failed_notification()
+ 
+-        Args:
+-            req_id: The request ID.
+-            handle: The transfer handle.
+-        """
+-        # Use .get() here as the metadata cleanup is handled by get_finished()
+-        # TODO (NickLucche) handle failed transfer for HMA.
+-        if (meta := self._recving_metadata.get(req_id)) and not self._is_hma_required:
+-            self._invalid_block_ids.put(set(meta.local_block_ids[0]))
+-        self._failed_recv_reqs.put(req_id)
++    def _handle_failed_transfer(self, req_id: str, handle: int | None):
++        """Handle setup failure without aborting already-posted siblings."""
+         if handle is not None:
+             self.nixl_wrapper.release_xfer_handle(handle)
+         self.xfer_stats.record_failed_transfer()
++        with self._failed_recv_lock:
++            if self._recving_transfers.get(req_id):
++                self._failed_recv_pending.add(req_id)
++                return
++            self._failed_recv_pending.discard(req_id)
++        self._report_failed_recv(req_id)
++
++    def _report_failed_recv(self, req_id: str) -> None:
++        """Report failure once no transfer can still write request blocks."""
++        with self._failed_recv_lock:
++            if req_id in self._failed_recv_reported:
++                return
++            self._failed_recv_reported.add(req_id)
++        if (meta := self._recving_metadata.get(req_id)) and not self._is_hma_required:
++            self._invalid_block_ids.put(set(meta.local_block_ids[0]))
++        self._failed_recv_reqs.put(req_id)
++        self._pending_recv_notifs.pop(req_id, None)
+ 
+     def start_load_kv(self, metadata: NixlConnectorMetadata):
+         """
+@@ -2085,14 +2204,15 @@ class NixlConnectorWorker:
+                 spec.remote_rank
+             ]
+ 
+-            self._read_blocks(
++            if not self._read_blocks(
+                 read_spec=spec,
+                 request_id=req_id,
+                 dst_engine_id=meta.remote.engine_id,
+                 remote_request_id=meta.remote.request_id,
+                 local_xfer_side_handle=local_xfer_side_handle,
+                 remote_xfer_side_handle=remote_xfer_side_handle,
+-            )
++            ):
++                return
+ 
+         if self.use_mla and tp_ratio < 0 and read_specs:
+             # ..but we still need to notify the other remote ranks that we
+@@ -2111,7 +2231,7 @@ class NixlConnectorWorker:
+         remote_request_id: str,
+         local_xfer_side_handle: int,
+         remote_xfer_side_handle: int,
+-    ):
++    ) -> bool:
+         """
+         Post a READ point-to-point xfer request from a single local worker to
+         a single remote worker.
+@@ -2182,7 +2302,7 @@ class NixlConnectorWorker:
+                     remote_agent_name=agent_name,
+                 )
+                 self.xfer_stats.record_failed_notification()
+-            return
++            return True
+ 
+         assert (
+             len(remote_block_ids)
+@@ -2217,6 +2337,18 @@ class NixlConnectorWorker:
+         # Prepare transfer with Nixl.
+         handle = None
+         try:
++            if self._mixed_mem_types:
++                self._read_blocks_mixed(
++                    request_id=request_id,
++                    local_block_size_key=remote_info.remote_block_size,
++                    local_device_handle=local_xfer_side_handle,
++                    remote_xfer_side_handle=remote_xfer_side_handle,
++                    local_block_descs_ids=local_block_descs_ids,
++                    remote_block_descs_ids=remote_block_descs_ids,
++                    notif_agent=self._remote_agents[dst_engine_id][remote_rank],
++                    notif_id=notif_id,
++                )
++                return True
+             handle = self.nixl_wrapper.make_prepped_xfer(
+                 "READ",
+                 local_xfer_side_handle,
+@@ -2231,6 +2363,7 @@ class NixlConnectorWorker:
+ 
+             # Use handle to check completion in future step().
+             self._recving_transfers[request_id].append(handle)
++            return True
+         except Exception as e:
+             # mark all (logical) blocks for this request as invalid
+             self._log_failure(
+@@ -2242,6 +2375,58 @@ class NixlConnectorWorker:
+                 remote_rank=remote_rank,
+             )
+             self._handle_failed_transfer(request_id, handle)
++            return False
++
++    def _read_blocks_mixed(
++        self,
++        request_id: str,
++        local_block_size_key: int,
++        local_device_handle: int,
++        remote_xfer_side_handle: int,
++        local_block_descs_ids: np.ndarray,
++        remote_block_descs_ids: np.ndarray,
++        notif_agent: str,
++        notif_id: bytes,
++    ) -> None:
++        """Split one logical READ into DRAM and device descriptor lists."""
++        desc_is_dram = self._desc_is_dram_by_block_size[local_block_size_key]
++        desc_pos = self._desc_pos_by_block_size[local_block_size_key]
++        dram_handle = self._dram_src_handles_by_block_size[local_block_size_key]
++        local_ids = np.asarray(local_block_descs_ids)
++        remote_ids = np.asarray(remote_block_descs_ids)
++        is_dram = desc_is_dram[local_ids]
++
++        handles: list[int] = []
++        try:
++            for type_mask, local_handle in (
++                (is_dram, dram_handle),
++                (~is_dram, local_device_handle),
++            ):
++                handles.append(
++                    self.nixl_wrapper.make_prepped_xfer(
++                        "READ",
++                        local_handle,
++                        desc_pos[local_ids[type_mask]],
++                        remote_xfer_side_handle,
++                        remote_ids[type_mask],
++                    )
++                )
++        except Exception:
++            for prepared in handles:
++                self.nixl_wrapper.release_xfer_handle(prepared)
++            raise
++
++        self._pending_recv_notifs.setdefault(request_id, []).append(
++            (notif_agent, notif_id)
++        )
++        for index, prepared in enumerate(handles):
++            try:
++                self.nixl_wrapper.transfer(prepared)
++            except Exception:
++                for unstarted in handles[index:]:
++                    self.nixl_wrapper.release_xfer_handle(unstarted)
++                raise
++            self._recving_transfers[request_id].append(prepared)
+ 
+     def get_mapped_blocks(
+         self, block_ids: np.ndarray, block_size_ratio: int
+@@ -2458,26 +2643,47 @@ class NixlConnectorWorker:
+         if not hasattr(self, "_handshake_initiation_executor"):
+             # error happens during init, no need to shutdown
+             return
+-        self._handshake_initiation_executor.shutdown(wait=False)
+-        for handles in self._recving_transfers.values():
+-            for handle in handles:
+-                self.nixl_wrapper.release_xfer_handle(handle)
++        self._handshake_initiation_executor.shutdown(wait=False, cancel_futures=True)
++        try:
++            for handles in self._recving_transfers.values():
++                for handle in handles:
++                    self.nixl_wrapper.release_xfer_handle(handle)
++        except Exception:
++            logger.exception("NIXL transfer-handle release failed at shutdown.")
+         self._recving_transfers.clear()
+-        for handle in self.src_xfer_handles_by_block_size.values():
+-            self.nixl_wrapper.release_dlist_handle(handle)
+-        self.src_xfer_handles_by_block_size.clear()
+-        for handles in self.src_xfer_handles_by_tp_ratio.values():
+-            for handle in handles:
++        try:
++            for handle in self.src_xfer_handles_by_block_size.values():
+                 self.nixl_wrapper.release_dlist_handle(handle)
++            for handle in self._dram_src_handles_by_block_size.values():
++                self.nixl_wrapper.release_dlist_handle(handle)
++            for handles in self.src_xfer_handles_by_tp_ratio.values():
++                for handle in handles:
++                    self.nixl_wrapper.release_dlist_handle(handle)
++            for dst_xfer_side_handles in self.dst_xfer_side_handles.values():
++                for dst_xfer_side_handle in dst_xfer_side_handles.values():
++                    self.nixl_wrapper.release_dlist_handle(dst_xfer_side_handle)
++        except Exception:
++            logger.exception("NIXL dlist-handle release failed at shutdown.")
++        self.src_xfer_handles_by_block_size.clear()
++        self._dram_src_handles_by_block_size.clear()
+         self.src_xfer_handles_by_tp_ratio.clear()
+-        for dst_xfer_side_handles in self.dst_xfer_side_handles.values():
+-            for dst_xfer_side_handle in dst_xfer_side_handles.values():
+-                self.nixl_wrapper.release_dlist_handle(dst_xfer_side_handle)
+         self.dst_xfer_side_handles.clear()
+-        for remote_agents in self._remote_agents.values():
+-            for agent_name in remote_agents.values():
+-                self.nixl_wrapper.remove_remote_agent(agent_name)
++        self._desc_is_dram_by_block_size.clear()
++        self._desc_pos_by_block_size.clear()
++        self._pending_recv_notifs.clear()
++        self._failed_recv_pending.clear()
++        self._failed_recv_reported.clear()
++        try:
++            for remote_agents in self._remote_agents.values():
++                for agent_name in remote_agents.values():
++                    self.nixl_wrapper.remove_remote_agent(agent_name)
++        except Exception:
++            logger.exception("NIXL remote-agent cleanup failed at shutdown.")
+         self._remote_agents.clear()
+-        for desc in self._registered_descs:
+-            self.nixl_wrapper.deregister_memory(desc)
+-        self._registered_descs.clear()
++        try:
++            for desc in self._registered_descs:
++                self.nixl_wrapper.deregister_memory(desc)
++        finally:
++            self._registered_descs.clear()
++            self.device_kv_caches = {}
++            self.host_xfer_buffers = {}
+diff --git a/vllm/model_executor/layers/attention/mla_attention.py b/vllm/model_executor/layers/attention/mla_attention.py
+index 71fd297a7..e4261a077 100644
+--- a/vllm/model_executor/layers/attention/mla_attention.py
++++ b/vllm/model_executor/layers/attention/mla_attention.py
+@@ -319,6 +319,12 @@ def _detect_output_quant_key(
+     return kFp8StaticTensorSym
+ 
+ 
++def _prepare_hisparse_for_batch(impl, attn_metadata) -> None:
++    prepare = getattr(impl, "prepare_hisparse_for_batch", None)
++    if prepare is not None:
++        prepare(attn_metadata)
++
++
+ class MLAAttention(nn.Module, AttentionLayerBase):
+     """Multi-Head Latent Attention layer.
+ 
+@@ -562,6 +568,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
+             assert isinstance(slot_mapping, dict), (
+                 f"Expected slot_mapping to be a dict, got {type(slot_mapping)}. "
+             )
++            _prepare_hisparse_for_batch(self.impl, attn_metadata)
+             self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
+                 kv_c_normed,
+                 k_pe,
+@@ -1006,8 +1013,11 @@ def unified_mla_kv_cache_update(
+     the data dependency between them to ensure torch.compile preserves ordering.
+     """
+     layer_name = _resolve_layer_name(layer_name)
+-    _, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(layer_name)
++    attn_metadata, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
++        layer_name
++    )
+     if layer_slot_mapping is not None:
++        _prepare_hisparse_for_batch(attn_layer.impl, attn_metadata)
+         attn_layer.impl.do_kv_cache_update(  # type: ignore[attr-defined]
+             kv_c_normed,
+             k_pe,
+diff --git a/vllm/model_executor/models/deepseek_v2.py b/vllm/model_executor/models/deepseek_v2.py
+index 44797874a..ec5eac2d9 100644
+--- a/vllm/model_executor/models/deepseek_v2.py
++++ b/vllm/model_executor/models/deepseek_v2.py
+@@ -114,6 +114,24 @@ from .utils import (
+ logger = init_logger(__name__)
+ 
+ 
++def _should_skip_indexer_topk(
++    config: DeepseekV2Config | DeepseekV3Config,
++    layer_id: int,
++) -> bool:
++    """Whether this layer reuses the preceding IndexCache top-k result."""
++    indexer_types = getattr(config, "indexer_types", None)
++    if indexer_types is not None and 0 <= layer_id < len(indexer_types):
++        return str(indexer_types[layer_id]).lower() in ("s", "shared")
++
++    pattern = getattr(config, "index_topk_pattern", None)
++    if pattern is not None and 0 <= layer_id < len(pattern):
++        return str(pattern[layer_id]).lower() in ("s", "shared")
++
++    freq = max(int(getattr(config, "index_topk_freq", 1)), 1)
++    offset = int(getattr(config, "index_skip_topk_offset", 2))
++    return max(layer_id - offset + 1, 0) % freq != 0
++
++
+ class DeepseekAttention(nn.Module):
+     """Normal MHA implementation used by Deepseek v1."""
+ 
+@@ -1008,15 +1026,8 @@ class DeepseekV2MLAAttention(nn.Module):
+             # token selection computations in sparse attention.
+             use_index_cache = getattr(config, "use_index_cache", False)
+             if use_index_cache:
+-                # IndexCache config
+-                # Refer: https://arxiv.org/abs/2603.12201 for more details.
+-                _index_topk_freq = getattr(config, "index_topk_freq", 1)
+-                _index_topk_pattern = getattr(config, "index_topk_pattern", None)
+                 layer_id = extract_layer_index(prefix)
+-                if _index_topk_pattern is None:
+-                    _skip_topk = max(layer_id - 1, 0) % _index_topk_freq != 0
+-                elif 0 <= layer_id < len(_index_topk_pattern):
+-                    _skip_topk = _index_topk_pattern[layer_id] == "S"
++                _skip_topk = _should_skip_indexer_topk(config, layer_id)
+ 
+         else:
+             self.indexer_rope_emb = None
+diff --git a/vllm/v1/attention/backends/mla/flashmla_sparse.py b/vllm/v1/attention/backends/mla/flashmla_sparse.py
+index 9140a6fcc..e28612542 100644
+--- a/vllm/v1/attention/backends/mla/flashmla_sparse.py
++++ b/vllm/v1/attention/backends/mla/flashmla_sparse.py
+@@ -18,7 +18,10 @@ from vllm.platforms.interface import DeviceCapability
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.platform_utils import num_compute_units
+-from vllm.utils.torch_utils import is_quantized_kv_cache
++from vllm.utils.torch_utils import (
++    is_quantized_kv_cache,
++    kv_cache_dtype_str_to_dtype,
++)
+ from vllm.v1.attention.backend import (
+     AttentionBackend,
+     AttentionCGSupport,
+@@ -30,6 +33,14 @@ from vllm.v1.attention.backend import (
+     SparseMLAAttentionImpl,
+ )
+ from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
++from vllm.v1.attention.backends.mla.hisparse import (
++    FP8_DS_MLA_ROW_BYTES,
++    HiSparseCoordinator,
++    create_hisparse_coordinator,
++    get_hisparse_group_leader,
++    is_hisparse_decode_batch,
++    set_hisparse_group_leader,
++)
+ from vllm.v1.attention.backends.mla.sparse_utils import (
+     triton_convert_req_index_to_global_index,
+ )
+@@ -162,6 +173,7 @@ class FlashMLASparseMetadata(AttentionMetadata):
+ 
+     block_table: torch.Tensor
+     req_id_per_token: torch.Tensor
++    seq_lens: torch.Tensor
+     block_size: int = 64
+     topk_tokens: int = 2048
+ 
+@@ -222,6 +234,8 @@ class FlashMLASparseMetadata(AttentionMetadata):
+ 
+     fp8_extra_metadata: FP8SeparatePrefillDecode | FP8KernelMetadata | None = None
+     fp8_use_mixed_batch: bool = False
++    num_decodes: int = 0
++    num_decode_tokens: int = 0
+ 
+     # Pre-computed C128A metadata (DeepseekV4 only, compress_ratio == 128).
+     # Decode: global slot ids + valid-entry counts (fused from positions).
+@@ -582,6 +596,12 @@ class FlashMLASparseMetadataBuilder(AttentionMetadataBuilder[FlashMLASparseMetad
+         )
+         req_id_per_token = self.req_id_per_token_buffer[:num_tokens]
+ 
++        num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
++            cm,
++            decode_threshold=self.reorder_batch_threshold or 1,
++            require_uniform=True,
++        )
++
+         slot_mapping = cm.slot_mapping
+         if self.compress_ratio > 1:
+             slot_mapping = get_compressed_slot_mapping(
+@@ -627,10 +647,13 @@ class FlashMLASparseMetadataBuilder(AttentionMetadataBuilder[FlashMLASparseMetad
+             slot_mapping=slot_mapping,
+             block_table=cm.block_table_tensor,
+             req_id_per_token=req_id_per_token,
++            seq_lens=cm.seq_lens,
+             block_size=self.kv_cache_spec.block_size,
+             topk_tokens=self.topk_tokens,
+             fp8_extra_metadata=fp8_extra_metadata,
+             fp8_use_mixed_batch=fp8_use_mixed_batch,
++            num_decodes=num_decodes,
++            num_decode_tokens=num_decode_tokens,
+             **c128a_fields,
+         )
+ 
+@@ -717,15 +740,50 @@ class FlashMLASparseImpl(SparseMLAAttentionImpl[FlashMLASparseMetadata]):
+         self.kv_cache_dtype = kv_cache_dtype
+         self.kv_lora_rank: int = mla_args["kv_lora_rank"]
+         self.softmax_scale = scale
+-        assert indexer is not None
+-        self.topk_indices_buffer: torch.Tensor | None = indexer.topk_indices_buffer
++        self.topk_indices_buffer: torch.Tensor | None = (
++            indexer.topk_indices_buffer if indexer is not None else topk_indices_buffer
++        )
++        self.hisparse_coordinator: HiSparseCoordinator | None = None
++        vllm_config = get_current_vllm_config()
++        if vllm_config.attention_config.hisparse_config is not None:
++            if kv_cache_dtype == "fp8_ds_mla":
++                row_width = FP8_DS_MLA_ROW_BYTES
++                cache_dtype = torch.uint8
++            else:
++                row_width = head_size
++                cache_dtype = kv_cache_dtype_str_to_dtype(
++                    kv_cache_dtype, vllm_config.model_config
++                )
++            model_top_k = (
++                indexer.topk_tokens
++                if indexer is not None
++                else vllm_config.model_config.hf_config.index_topk
++            )
++            self.hisparse_coordinator = create_hisparse_coordinator(
++                vllm_config,
++                model_top_k,
++                row_width=row_width,
++                kv_dtype=cache_dtype,
++            )
++            group_namespace = f"flashmla:{self.hisparse_coordinator.device}"
++            if indexer is not None:
++                set_hisparse_group_leader(group_namespace, self.hisparse_coordinator)
++            else:
++                leader = get_hisparse_group_leader(group_namespace)
++                if leader is None:
++                    raise RuntimeError(
++                        "HiSparse indexCache shared layer was initialized "
++                        "before its full/leader layer."
++                    )
++                self.hisparse_coordinator.join_group(leader)
++        self._hisparse_decode_batch = False
++        self._hisparse_dummy_batch = False
+         # Prefill BF16 kernel requires 64 on Hopper, 128 on Blackwell
+         self.prefill_padding = (
+             128 if current_platform.is_device_capability_family(100) else 64
+         )
+         self.fp8_decode_padded_heads = self._compute_fp8_decode_padded_heads(num_heads)
+ 
+-        vllm_config = get_current_vllm_config()
+         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+         q_concat_shape = (max_tokens, num_heads, head_size)
+         if is_quantized_kv_cache(kv_cache_dtype):
+@@ -752,6 +810,78 @@ class FlashMLASparseImpl(SparseMLAAttentionImpl[FlashMLASparseMetadata]):
+                 (q_concat_shape, torch.bfloat16),
+             )
+ 
++    def prepare_hisparse_for_batch(
++        self, attn_metadata: FlashMLASparseMetadata | None
++    ) -> None:
++        self._hisparse_dummy_batch = attn_metadata is None
++        self._hisparse_decode_batch = bool(
++            self.hisparse_coordinator is not None
++            and attn_metadata is not None
++            and is_hisparse_decode_batch(
++                max_query_len=attn_metadata.max_query_len,
++                num_reqs=attn_metadata.num_reqs,
++                num_actual_tokens=attn_metadata.num_actual_tokens,
++            )
++        )
++
++    def do_kv_cache_update(
++        self,
++        kv_c_normed: torch.Tensor,
++        k_pe: torch.Tensor,
++        kv_cache: torch.Tensor,
++        slot_mapping: torch.Tensor,
++        kv_cache_dtype: str,
++        k_scale: torch.Tensor,
++    ) -> None:
++        if self.hisparse_coordinator is None:
++            return super().do_kv_cache_update(
++                kv_c_normed,
++                k_pe,
++                kv_cache,
++                slot_mapping,
++                kv_cache_dtype,
++                k_scale,
++            )
++        if self._hisparse_dummy_batch:
++            return
++        writer = (
++            self.hisparse_coordinator.write_newest_rows
++            if self._hisparse_decode_batch
++            else self.hisparse_coordinator.write_rows_to_host
++        )
++        writer(
++            kv_c_normed,
++            k_pe,
++            kv_cache,
++            slot_mapping,
++            kv_cache_dtype,
++            k_scale,
++        )
++
++    def _hisparse_swap_in(
++        self,
++        kv_cache: torch.Tensor,
++        topk_indices: torch.Tensor,
++        attn_metadata: FlashMLASparseMetadata,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        coordinator = self.hisparse_coordinator
++        assert coordinator is not None
++        if coordinator.leader is not None:
++            return coordinator.apply_plan(
++                kv_cache=kv_cache,
++                block_size=attn_metadata.block_size,
++                num_tokens=topk_indices.shape[0],
++            )
++        return coordinator.swap_in(
++            kv_cache=kv_cache,
++            req_id_per_token=attn_metadata.req_id_per_token,
++            block_table=attn_metadata.block_table,
++            topk_indices=topk_indices,
++            block_size=attn_metadata.block_size,
++            slot_mapping=attn_metadata.slot_mapping,
++            produce_plan=bool(coordinator.group_shared),
++        )
++
+     def _forward_bf16_kv(
+         self,
+         q: torch.Tensor,
+@@ -759,6 +889,16 @@ class FlashMLASparseImpl(SparseMLAAttentionImpl[FlashMLASparseMetadata]):
+         topk_indices: torch.Tensor,
+         attn_metadata: FlashMLASparseMetadata,
+     ) -> torch.Tensor:
++        if self._hisparse_decode_batch:
++            hot_cache, hot_indices = self._hisparse_swap_in(
++                kv_c_and_k_pe_cache, topk_indices, attn_metadata
++            )
++            return self._bf16_flash_mla_kernel(q, hot_cache, hot_indices)
++        if kv_c_and_k_pe_cache.device.type == "cpu":
++            raise NotImplementedError(
++                "The v0.22 FlashMLA HiSparse backport currently supports "
++                "host-resident pure decode only; use a PD decode instance."
++            )
+         # Convert per-request indices to global slots (decode) or workspace
+         # offsets (prefill).
+         topk_indices = triton_convert_req_index_to_global_index(
+@@ -785,6 +925,19 @@ class FlashMLASparseImpl(SparseMLAAttentionImpl[FlashMLASparseMetadata]):
+         fp8_metadata = attn_metadata.fp8_extra_metadata
+         assert isinstance(fp8_metadata, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
+         num_decodes = fp8_metadata.num_decodes
++        num_decode_tokens = fp8_metadata.num_decode_tokens
++        num_prefill_tokens = fp8_metadata.num_prefill_tokens
++        decode_cache = kv_c_and_k_pe_cache
++        resolved_decode_topk: torch.Tensor | None = None
++        if self.hisparse_coordinator is not None:
++            if num_prefill_tokens > 0:
++                raise NotImplementedError(
++                    "The v0.22 FlashMLA HiSparse backport does not support "
++                    "FP8 local-prefill/mixed batches; use a PD decode instance."
++                )
++            decode_cache, resolved_decode_topk = self._hisparse_swap_in(
++                kv_c_and_k_pe_cache, topk_indices, attn_metadata
++            )
+ 
+         prefill_request_ids = None
+         prefill_workspace_starts = None
+@@ -800,16 +953,19 @@ class FlashMLASparseImpl(SparseMLAAttentionImpl[FlashMLASparseMetadata]):
+         # For BF16 cache: always use global cache slots (no workspace)
+         # prefill_workspace_starts has been adjusted in-place per chunk so
+         # prefill indices automatically come out chunk-local
+-        topk_indices = triton_convert_req_index_to_global_index(
+-            attn_metadata.req_id_per_token,
+-            attn_metadata.block_table,
+-            topk_indices,
+-            BLOCK_SIZE=attn_metadata.block_size,
+-            NUM_TOPK_TOKENS=topk_indices.shape[1],
+-            HAS_PREFILL_WORKSPACE=has_prefill_workspace,
+-            prefill_workspace_request_ids=prefill_request_ids,
+-            prefill_workspace_starts=prefill_workspace_starts,
+-        )
++        if resolved_decode_topk is None:
++            topk_indices = triton_convert_req_index_to_global_index(
++                attn_metadata.req_id_per_token,
++                attn_metadata.block_table,
++                topk_indices,
++                BLOCK_SIZE=attn_metadata.block_size,
++                NUM_TOPK_TOKENS=topk_indices.shape[1],
++                HAS_PREFILL_WORKSPACE=has_prefill_workspace,
++                prefill_workspace_request_ids=prefill_request_ids,
++                prefill_workspace_starts=prefill_workspace_starts,
++            )
++        else:
++            topk_indices = resolved_decode_topk
+ 
+         fp8_metadata = attn_metadata.fp8_extra_metadata
+         assert isinstance(fp8_metadata, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
+@@ -828,7 +984,7 @@ class FlashMLASparseImpl(SparseMLAAttentionImpl[FlashMLASparseMetadata]):
+             assert fp8_metadata.decode is not None
+             attn_out, _ = self._fp8_flash_mla_kernel(
+                 q=q,
+-                kv_c_and_k_pe_cache=kv_c_and_k_pe_cache,
++                kv_c_and_k_pe_cache=decode_cache,
+                 topk_indices=topk_indices,
+                 kernel_metadata=fp8_metadata.decode.kernel_metadata,
+             )
+@@ -836,9 +992,6 @@ class FlashMLASparseImpl(SparseMLAAttentionImpl[FlashMLASparseMetadata]):
+             #              -> (num_decode_tokens, num_heads, head_dim_v)
+             return reshape_attn_output_for_spec_decode(attn_out)
+ 
+-        num_decode_tokens = fp8_metadata.num_decode_tokens
+-        num_prefill_tokens = fp8_metadata.num_prefill_tokens
+-
+         # Pure decode: direct call without allocation
+         if num_decode_tokens > 0 and num_prefill_tokens == 0:
+             assert fp8_metadata.decode is not None
+@@ -893,15 +1046,25 @@ class FlashMLASparseImpl(SparseMLAAttentionImpl[FlashMLASparseMetadata]):
+         prefill kernel which has head padding overhead when num_heads is small.
+         Used when use_mixed_batch is True.
+         """
+-        # Convert per-request indices to global slots (decode) or workspace
+-        # offsets (prefill).
+-        topk_indices = triton_convert_req_index_to_global_index(
+-            attn_metadata.req_id_per_token,
+-            attn_metadata.block_table,
+-            topk_indices,
+-            BLOCK_SIZE=attn_metadata.block_size,
+-            NUM_TOPK_TOKENS=topk_indices.shape[1],
+-        )
++        if self._hisparse_decode_batch:
++            kv_c_and_k_pe_cache, topk_indices = self._hisparse_swap_in(
++                kv_c_and_k_pe_cache, topk_indices, attn_metadata
++            )
++        else:
++            if kv_c_and_k_pe_cache.device.type == "cpu":
++                raise NotImplementedError(
++                    "The v0.22 FlashMLA HiSparse backport does not support "
++                    "FP8 local-prefill/mixed batches; use a PD decode instance."
++                )
++            # Convert per-request indices to global slots (decode) or workspace
++            # offsets (prefill).
++            topk_indices = triton_convert_req_index_to_global_index(
++                attn_metadata.req_id_per_token,
++                attn_metadata.block_table,
++                topk_indices,
++                BLOCK_SIZE=attn_metadata.block_size,
++                NUM_TOPK_TOKENS=topk_indices.shape[1],
++            )
+ 
+         assert attn_metadata.fp8_extra_metadata is not None
+         assert isinstance(
+diff --git a/vllm/v1/attention/backends/mla/hisparse.py b/vllm/v1/attention/backends/mla/hisparse.py
+new file mode 100644
+index 000000000..f1ac2c332
+--- /dev/null
++++ b/vllm/v1/attention/backends/mla/hisparse.py
+@@ -0,0 +1,1020 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Host-resident sparse-MLA KV cache with a per-request device hot set.
++
++This is a backport of the control plane introduced by vLLM PR #46326.  The
++original change requires three CUDA kernels.  This version keeps the same
++state and tensor contracts but also provides a device-agnostic PyTorch
++fallback so out-of-tree devices can integrate a native implementation later.
++
++The fallback is intentionally correctness-first: it copies the small LRU
++metadata to CPU once per layer and performs host/device row copies with
++``index_select``/``index_copy_``.  It is not graph-capture safe and is not a
++performance replacement for a native NPU/CUDA kernel.
++"""
++
++from __future__ import annotations
++
++import math
++from dataclasses import dataclass
++from typing import TYPE_CHECKING, Any
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.utils.math_utils import round_up
++
++if TYPE_CHECKING:
++    from vllm.config import VllmConfig
++
++logger = init_logger(__name__)
++
++# DeepSeek/GLM sparse MLA FP8 row layout:
++# 512 B quantized NoPE + 16 B scales + 128 B RoPE.
++FP8_DS_MLA_ROW_BYTES = 656
++HOT_REGION_ALIGN = 128
++HOT_BUFFER_DEVICE_WARN_FRACTION = 0.5
++# Keep the public config compatible with the PR's CUDA ABI, where LRU slots
++# are int16 and ``hot_size < 32767``.
++MAX_DEVICE_BUFFER_SIZE = torch.iinfo(torch.int16).max - 1
++
++
++def is_hisparse_decode_batch(
++    *,
++    max_query_len: int,
++    num_reqs: int,
++    num_actual_tokens: int,
++) -> bool:
++    """Return whether rows map one-to-one to non-speculative decode requests."""
++    return max_query_len == 1 and num_reqs == num_actual_tokens
++
++
++@dataclass(frozen=True)
++class HiSparseConfig:
++    top_k: int
++    device_buffer_size: int
++    host_pool_gib: float
++
++    @classmethod
++    def from_vllm_config(
++        cls,
++        vllm_config: VllmConfig,
++        model_top_k: int,
++    ) -> HiSparseConfig | None:
++        attention_config = getattr(vllm_config, "attention_config", None)
++        raw_config = getattr(attention_config, "hisparse_config", None)
++        if raw_config is None:
++            return None
++        if not isinstance(raw_config, dict):
++            raise ValueError("attention_config.hisparse_config must be a dict.")
++
++        known_keys = {"device_buffer_size", "host_pool_gib"}
++        unknown_keys = set(raw_config) - known_keys
++        if unknown_keys:
++            raise ValueError(
++                f"Unknown hisparse_config keys: {sorted(unknown_keys)}. "
++                f"Known keys: {sorted(known_keys)}."
++            )
++        if model_top_k <= 0:
++            raise ValueError(
++                f"HiSparse index_topk must be positive, got {model_top_k}."
++            )
++
++        try:
++            device_buffer_size = int(
++                raw_config.get("device_buffer_size", 2 * model_top_k)
++            )
++        except (TypeError, ValueError, OverflowError) as exc:
++            raise ValueError("HiSparse device_buffer_size must be an integer.") from exc
++
++        if raw_config.get("host_pool_gib") is None:
++            raise ValueError(
++                "HiSparse requires hisparse_config.host_pool_gib: size it as "
++                "(usable node RAM - co-tenants) / ranks-per-node."
++            )
++        try:
++            host_pool_gib = float(raw_config["host_pool_gib"])
++        except (TypeError, ValueError, OverflowError) as exc:
++            raise ValueError("HiSparse host_pool_gib must be a finite number.") from exc
++
++        if device_buffer_size < model_top_k:
++            raise ValueError(
++                "HiSparse device_buffer_size must be at least the model's "
++                f"index_topk. Got device_buffer_size={device_buffer_size}, "
++                f"index_topk={model_top_k}."
++            )
++        if device_buffer_size > MAX_DEVICE_BUFFER_SIZE:
++            raise ValueError(
++                "HiSparse device_buffer_size exceeds the CUDA int16 LRU "
++                "index range: "
++                f"{device_buffer_size} > {MAX_DEVICE_BUFFER_SIZE}."
++            )
++        if not math.isfinite(host_pool_gib) or host_pool_gib <= 0:
++            raise ValueError("HiSparse host_pool_gib must be finite and positive.")
++
++        return cls(
++            top_k=model_top_k,
++            device_buffer_size=device_buffer_size,
++            host_pool_gib=host_pool_gib,
++        )
++
++
++def _has_hisparse_ops() -> bool:
++    """Whether the optional CUDA implementation from PR #46326 is available."""
++    try:
++        try:
++            import vllm._C_stable_libtorch  # noqa: F401
++        except ImportError:
++            import vllm._C  # noqa: F401
++    except ImportError:
++        return False
++    cache_ops = getattr(torch.ops, "_C_cache_ops", None)
++    return cache_ops is not None and all(
++        hasattr(cache_ops, name)
++        for name in ("hisparse_swap_in", "hisparse_gather_plan", "hisparse_backup")
++    )
++
++
++def uses_hisparse_python_fallback(device: torch.device | str | None = None) -> bool:
++    """Return whether HiSparse will use the PyTorch reference implementation."""
++    if device is None:
++        from vllm.platforms import current_platform
++
++        if not current_platform.is_cuda():
++            return True
++    elif torch.device(device).type != "cuda":
++        return True
++    return not _has_hisparse_ops()
++
++
++def _num_real_rows(
++    num_real_reqs: torch.Tensor | None,
++    max_rows: int,
++) -> int:
++    if num_real_reqs is None:
++        return max_rows
++    return max(0, min(max_rows, int(num_real_reqs.detach().to("cpu")[0])))
++
++
++def _copy_rows(
++    src_cache: torch.Tensor,
++    src_indices: torch.Tensor,
++    dst_cache: torch.Tensor,
++    dst_indices: torch.Tensor,
++) -> None:
++    """Copy selected flattened rows across arbitrary torch devices."""
++    src = src_cache.reshape(-1, src_cache.shape[-1])
++    dst = dst_cache.reshape(-1, dst_cache.shape[-1])
++    src_cpu = src_indices.detach().reshape(-1).to(device="cpu", dtype=torch.long)
++    dst_cpu = dst_indices.detach().reshape(-1).to(device="cpu", dtype=torch.long)
++    valid = (
++        (src_cpu >= 0)
++        & (dst_cpu >= 0)
++        & (src_cpu < src.shape[0])
++        & (dst_cpu < dst.shape[0])
++    )
++    if not bool(valid.any()):
++        return
++    src_cpu = src_cpu[valid]
++    dst_cpu = dst_cpu[valid]
++    src_device_indices = src_cpu.to(src.device)
++    rows = src.index_select(0, src_device_indices)
++    rows = rows.to(
++        device=dst.device,
++        dtype=dst.dtype,
++        non_blocking=src.device.type == "cpu" and src.is_pinned(),
++    )
++    dst.index_copy_(0, dst_cpu.to(dst.device), rows)
++
++
++def torch_hisparse_backup(
++    src_cache: torch.Tensor,
++    src_indices: torch.Tensor,
++    host_cache: torch.Tensor,
++    dst_slots: torch.Tensor,
++) -> None:
++    """PyTorch equivalent of ``hisparse_backup``."""
++    _copy_rows(src_cache, src_indices, host_cache, dst_slots)
++
++
++def torch_hisparse_gather_plan(
++    host_cache: torch.Tensor,
++    hot_cache: torch.Tensor,
++    global_indices: torch.Tensor,
++    hot_indices: torch.Tensor,
++    miss_mask: torch.Tensor,
++    num_real_reqs: torch.Tensor | None = None,
++) -> None:
++    """PyTorch equivalent of ``hisparse_gather_plan``."""
++    rows = _num_real_rows(num_real_reqs, global_indices.shape[0])
++    src = global_indices[:rows].reshape(-1)
++    dst = hot_indices[:rows].reshape(-1)
++    mask = miss_mask[:rows].reshape(-1).to(device="cpu") != 0
++    if not bool(mask.any()):
++        return
++    _copy_rows(
++        src_cache=host_cache,
++        src_indices=src[mask.to(src.device)],
++        dst_cache=hot_cache,
++        dst_indices=dst[mask.to(dst.device)],
++    )
++
++
++def torch_hisparse_swap_in(
++    host_cache: torch.Tensor,
++    hot_cache: torch.Tensor,
++    global_indices: torch.Tensor,
++    newest_global_indices: torch.Tensor | None,
++    hot_indices: torch.Tensor,
++    device_global_indices: torch.Tensor,
++    lru_slots: torch.Tensor,
++    num_real_reqs: torch.Tensor | None,
++    region_stride: int,
++    device_buffer_size: int,
++    miss_mask: torch.Tensor | None = None,
++    stats: torch.Tensor | None = None,
++) -> None:
++    """Correctness-first PyTorch implementation of the HiSparse LRU resolver.
++
++    The metadata is transferred to CPU once, updated there, and copied back.
++    Duplicate top-k entries are handled deterministically and share one hot
++    slot, which is more defensive than the original test-only reference.
++    """
++    max_rows, top_k = global_indices.shape
++    rows = _num_real_rows(num_real_reqs, max_rows)
++    hot_indices.fill_(-1)
++    if miss_mask is not None:
++        miss_mask.zero_()
++    if rows == 0:
++        return
++
++    global_cpu = global_indices[:rows].detach().to("cpu", torch.int64).tolist()
++    host_rows = host_cache.reshape(-1, host_cache.shape[-1]).shape[0]
++    newest_cpu = (
++        newest_global_indices[:rows].detach().to("cpu", torch.int64).tolist()
++        if newest_global_indices is not None
++        else [-1] * rows
++    )
++    dgi_cpu = device_global_indices[:rows].detach().to("cpu", torch.int64).tolist()
++    lru_cpu = lru_slots[:rows].detach().to("cpu", torch.int64).tolist()
++    out_cpu = [[-1] * top_k for _ in range(rows)]
++    misses_cpu = [[0] * top_k for _ in range(rows)]
++
++    miss_src: list[int] = []
++    miss_dst: list[int] = []
++    hit_count = 0
++    miss_count = 0
++
++    for row in range(rows):
++        base = row * region_stride
++        # Corruption tripwire: discard invalid/duplicate LRU slots and append
++        # missing slots.  A bad native state therefore degrades to misses
++        # instead of producing an out-of-bounds device row.
++        valid_lru: list[int] = []
++        seen_lru: set[int] = set()
++        for slot in lru_cpu[row]:
++            if 0 <= slot < device_buffer_size and slot not in seen_lru:
++                valid_lru.append(slot)
++                seen_lru.add(slot)
++        valid_lru.extend(
++            slot for slot in range(device_buffer_size) if slot not in seen_lru
++        )
++
++        slot_of_global = {
++            int(global_id): slot
++            for slot, global_id in enumerate(dgi_cpu[row])
++            if 0 <= slot < device_buffer_size and global_id >= 0
++        }
++        hit_slot_set: set[int] = set()
++        pending: dict[int, tuple[int, list[int]]] = {}
++
++        for col, global_id_raw in enumerate(global_cpu[row]):
++            global_id = int(global_id_raw)
++            if global_id < 0 or global_id >= host_rows:
++                continue
++            if global_id == int(newest_cpu[row]):
++                out_cpu[row][col] = base + device_buffer_size
++                hit_count += 1
++                continue
++            slot = slot_of_global.get(global_id)
++            if slot is not None:
++                out_cpu[row][col] = base + slot
++                if slot not in hit_slot_set:
++                    hit_slot_set.add(slot)
++                hit_count += 1
++                continue
++            if global_id in pending:
++                pending[global_id][1].append(col)
++            else:
++                pending[global_id] = (-1, [col])
++
++        hit_slots = [slot for slot in valid_lru if slot in hit_slot_set]
++        evictables = [slot for slot in valid_lru if slot not in hit_slot_set]
++        if len(pending) > len(evictables):
++            raise RuntimeError(
++                "HiSparse LRU has fewer evictable slots than unique misses: "
++                f"row={row}, misses={len(pending)}, evictable={len(evictables)}, "
++                f"top_k={top_k}, device_buffer_size={device_buffer_size}."
++            )
++
++        miss_slots: list[int] = []
++        for (global_id, (_, columns)), slot in zip(pending.items(), evictables):
++            miss_slots.append(slot)
++            dgi_cpu[row][slot] = global_id
++            miss_src.append(global_id)
++            miss_dst.append(base + slot)
++            for col in columns:
++                out_cpu[row][col] = base + slot
++                misses_cpu[row][col] = 1
++                miss_count += 1
++
++        lru_cpu[row] = evictables[len(miss_slots) :] + miss_slots + hit_slots
++
++    hot_indices[:rows].copy_(
++        torch.tensor(out_cpu, dtype=hot_indices.dtype, device=hot_indices.device)
++    )
++    device_global_indices[:rows].copy_(
++        torch.tensor(
++            dgi_cpu,
++            dtype=device_global_indices.dtype,
++            device=device_global_indices.device,
++        )
++    )
++    lru_slots[:rows].copy_(
++        torch.tensor(lru_cpu, dtype=lru_slots.dtype, device=lru_slots.device)
++    )
++    if miss_mask is not None:
++        miss_mask[:rows].copy_(
++            torch.tensor(misses_cpu, dtype=miss_mask.dtype, device=miss_mask.device)
++        )
++    if miss_src:
++        _copy_rows(
++            host_cache,
++            torch.tensor(miss_src, dtype=torch.long),
++            hot_cache,
++            torch.tensor(miss_dst, dtype=torch.long, device=hot_cache.device),
++        )
++    if stats is not None:
++        stats.add_(
++            torch.tensor(
++                [hit_count, miss_count], dtype=stats.dtype, device=stats.device
++            )
++        )
++
++
++_NUM_REAL_REQS: dict[str, torch.Tensor] = {}
++_REGISTERED_HOST_RANGES: list[tuple[int, int]] = []
++_STATS: list[HiSparseCoordinator] = []
++_STATS_INTERVAL = 2000
++_stats_calls = 0
++_stats_last = (0, 0, 0)
++
++
++def _device_key(device: torch.device | str) -> str:
++    return str(torch.device(device))
++
++
++def get_num_real_reqs_tensor(device: torch.device | str) -> torch.Tensor:
++    device = torch.device(device)
++    key = _device_key(device)
++    tensor = _NUM_REAL_REQS.get(key)
++    if tensor is None:
++        tensor = torch.full(
++            (1,),
++            torch.iinfo(torch.int32).max,
++            dtype=torch.int32,
++            device=device,
++        )
++        _NUM_REAL_REQS[key] = tensor
++    return tensor
++
++
++def set_num_real_reqs(num_reqs: int) -> None:
++    global _stats_calls, _stats_last
++    for tensor in _NUM_REAL_REQS.values():
++        tensor.fill_(num_reqs)
++    _stats_calls += 1
++    if not _STATS or _stats_calls % _STATS_INTERVAL != 0:
++        return
++    hits = misses = gathered = 0
++    for coordinator in _STATS:
++        hit, miss = coordinator._swap_stats.detach().to("cpu").tolist()
++        hits += int(hit)
++        misses += int(miss)
++        gathered += int(miss) * coordinator.stats_row_bytes
++    delta = (
++        hits - _stats_last[0],
++        misses - _stats_last[1],
++        gathered - _stats_last[2],
++    )
++    _stats_last = (hits, misses, gathered)
++    total = delta[0] + delta[1]
++    if total:
++        logger.info(
++            "HiSparse (last %d steps): hit rate %.1f%%, %.2f GiB gathered "
++            "host->device (%d misses).",
++            _STATS_INTERVAL,
++            100.0 * delta[0] / total,
++            delta[2] / 2**30,
++            delta[1],
++        )
++
++
++def note_registered_host_range(ptr: int, nbytes: int) -> None:
++    _REGISTERED_HOST_RANGES.append((ptr, nbytes))
++
++
++def discard_registered_host_range(ptr: int) -> None:
++    global _REGISTERED_HOST_RANGES
++    _REGISTERED_HOST_RANGES = [
++        (start, size) for start, size in _REGISTERED_HOST_RANGES if start != ptr
++    ]
++
++
++def _covers_registered_host_range(ptr: int, nbytes: int) -> bool:
++    return any(
++        start <= ptr and ptr + nbytes <= start + size
++        for start, size in _REGISTERED_HOST_RANGES
++    )
++
++
++class _GroupPlan:
++    __slots__ = ("global_indices", "hot_indices", "miss_mask", "valid_counts")
++
++    def __init__(self, device: torch.device, max_rows: int, top_k: int) -> None:
++        self.global_indices = torch.full(
++            (max_rows, top_k), -1, dtype=torch.int32, device=device
++        )
++        self.hot_indices = torch.full_like(self.global_indices, -1)
++        self.miss_mask = torch.zeros_like(self.global_indices)
++        self.valid_counts: torch.Tensor | None = None
++
++
++_GROUP_PLANS: dict[tuple[str, int, int], _GroupPlan] = {}
++_GROUP_LEADERS: dict[str, Any] = {}
++
++
++def _get_group_plan(device: torch.device, max_rows: int, top_k: int) -> _GroupPlan:
++    key = (_device_key(device), max_rows, top_k)
++    plan = _GROUP_PLANS.get(key)
++    if plan is None:
++        plan = _GroupPlan(device, max_rows, top_k)
++        _GROUP_PLANS[key] = plan
++    return plan
++
++
++def set_hisparse_group_leader(namespace: str, leader: Any) -> None:
++    _GROUP_LEADERS[namespace] = leader
++
++
++def get_hisparse_group_leader(namespace: str) -> Any | None:
++    return _GROUP_LEADERS.get(namespace)
++
++
++def _leader_coordinators(static_forward_context: dict[str, Any]) -> list[Any]:
++    leaders: list[Any] = []
++    seen: set[int] = set()
++    for layer in static_forward_context.values():
++        coordinator = getattr(
++            getattr(layer, "impl", None), "hisparse_coordinator", None
++        )
++        if coordinator is None or getattr(coordinator, "leader", None) is not None:
++            continue
++        if id(coordinator) not in seen:
++            leaders.append(coordinator)
++            seen.add(id(coordinator))
++    return leaders
++
++
++def invalidate_blocks(
++    static_forward_context: dict[str, Any],
++    block_ids: list[int],
++    block_size: int,
++) -> None:
++    if not block_ids:
++        return
++    slots_by_device: dict[str, torch.Tensor] = {}
++    for coordinator in _leader_coordinators(static_forward_context):
++        key = _device_key(coordinator.device)
++        slots = slots_by_device.get(key)
++        if slots is None:
++            blocks = torch.tensor(
++                block_ids, dtype=torch.long, device=coordinator.device
++            )
++            offsets = torch.arange(
++                block_size, dtype=torch.long, device=coordinator.device
++            )
++            slots = (blocks[:, None] * block_size + offsets[None, :]).flatten()
++            slots_by_device[key] = slots
++        coordinator.invalidate_slots(slots)
++
++
++def reset_rows(static_forward_context: dict[str, Any], row_ids: list[int]) -> None:
++    if not row_ids:
++        return
++    rows_by_device: dict[str, torch.Tensor] = {}
++    for coordinator in _leader_coordinators(static_forward_context):
++        key = _device_key(coordinator.device)
++        rows = rows_by_device.get(key)
++        if rows is None:
++            rows = torch.tensor(row_ids, dtype=torch.long, device=coordinator.device)
++            rows_by_device[key] = rows
++        coordinator.reset_hot_rows(rows)
++
++
++def release_pinned_state() -> bool:
++    """Drop global coordinator state during in-process engine teardown."""
++    global _stats_calls, _stats_last
++    released = bool(_REGISTERED_HOST_RANGES)
++    for leader in list(_STATS):
++        for coordinator in (leader, *leader.group_shared):
++            if coordinator._host_cache is not None:
++                coordinator._host_cache = None
++                released = True
++    _STATS.clear()
++    _NUM_REAL_REQS.clear()
++    _GROUP_PLANS.clear()
++    _GROUP_LEADERS.clear()
++    _REGISTERED_HOST_RANGES.clear()
++    _stats_calls = 0
++    _stats_last = (0, 0, 0)
++    return released
++
++
++def convert_req_index_to_global_index(
++    req_id_per_token: torch.Tensor,
++    block_table: torch.Tensor,
++    token_indices: torch.Tensor,
++    block_size: int,
++    *,
++    return_valid_counts: bool = False,
++) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
++    """Device-agnostic logical-position to global-slot conversion."""
++    if token_indices.ndim != 2:
++        raise ValueError(
++            "HiSparse token_indices must be rank 2 [tokens, top_k], got "
++            f"{tuple(token_indices.shape)}."
++        )
++    num_tokens = token_indices.shape[0]
++    req_ids = req_id_per_token[:num_tokens].to(
++        device=token_indices.device, dtype=torch.long
++    )
++    table = block_table.to(token_indices.device)
++    positions = token_indices.to(torch.long)
++    block_indices = torch.div(positions.clamp(min=0), block_size, rounding_mode="floor")
++    valid = (
++        (positions >= 0)
++        & (req_ids[:, None] >= 0)
++        & (req_ids[:, None] < table.shape[0])
++        & (block_indices < table.shape[1])
++    )
++    safe_reqs = req_ids.clamp(min=0, max=max(table.shape[0] - 1, 0))
++    safe_blocks = block_indices.clamp(min=0, max=max(table.shape[1] - 1, 0))
++    physical_blocks = table[safe_reqs[:, None], safe_blocks].to(torch.long)
++    valid &= physical_blocks >= 0
++    global_indices = physical_blocks * block_size + positions.remainder(block_size)
++    global_indices = torch.where(valid, global_indices, -1).to(torch.int32)
++    if return_valid_counts:
++        return global_indices, valid.sum(dim=1, dtype=torch.int32)
++    return global_indices
++
++
++class HiSparseCoordinator:
++    """Per-layer host pool and device hot-buffer coordinator."""
++
++    def __init__(
++        self,
++        config: HiSparseConfig,
++        max_num_reqs: int,
++        row_width: int,
++        kv_dtype: torch.dtype,
++        device: torch.device | str,
++    ) -> None:
++        self.config = config
++        self.max_num_reqs = max_num_reqs
++        self.row_width = row_width
++        self.kv_dtype = kv_dtype
++        self.device = torch.device(device)
++        self._use_compiled_ops = self.device.type == "cuda" and _has_hisparse_ops()
++        self.region_stride = round_up(config.device_buffer_size + 1, HOT_REGION_ALIGN)
++        row_bytes = row_width * kv_dtype.itemsize
++        if row_bytes % 16 != 0:
++            raise ValueError(
++                f"HiSparse requires 16-byte aligned KV rows, got {row_bytes}B."
++            )
++
++        hot_rows = max_num_reqs * self.region_stride
++        self.hot_cache = torch.zeros(
++            (hot_rows, row_width), dtype=kv_dtype, device=self.device
++        )
++        self.device_global_indices: torch.Tensor | None = torch.full(
++            (max_num_reqs, config.device_buffer_size),
++            -1,
++            dtype=torch.int32,
++            device=self.device,
++        )
++        lru_dtype = torch.int16 if self._use_compiled_ops else torch.int32
++        self._lru_init: torch.Tensor | None = torch.arange(
++            config.device_buffer_size, dtype=lru_dtype, device=self.device
++        )
++        self.lru_slots: torch.Tensor | None = self._lru_init.repeat(
++            max_num_reqs, 1
++        ).contiguous()
++        self._newest_hot_slots = (
++            torch.arange(max_num_reqs, dtype=torch.long, device=self.device)
++            * self.region_stride
++            + config.device_buffer_size
++        )
++        self.num_real_reqs = get_num_real_reqs_tensor(self.device)
++        stats_dtype = torch.uint64 if self._use_compiled_ops else torch.int64
++        self._swap_stats = torch.zeros(2, dtype=stats_dtype, device=self.device)
++        self.stats_row_bytes = row_bytes
++        _STATS.append(self)
++
++        self._plan = _get_group_plan(self.device, max_num_reqs, config.top_k)
++        self.group_shared: list[HiSparseCoordinator] = []
++        self.leader: HiSparseCoordinator | None = None
++        self._host_cache: torch.Tensor | None = None
++
++    def join_group(self, leader: HiSparseCoordinator) -> None:
++        self.leader = leader
++        leader.group_shared.append(self)
++        leader.stats_row_bytes += self.stats_row_bytes
++        if self in _STATS:
++            _STATS.remove(self)
++        self.device_global_indices = None
++        self.lru_slots = None
++        self._lru_init = None
++
++    def hot_cache_paged(self, block_size: int) -> torch.Tensor:
++        if self.region_stride % block_size != 0:
++            raise ValueError(
++                f"HiSparse region_stride {self.region_stride} is not divisible "
++                f"by block_size {block_size}."
++            )
++        return self.hot_cache.view(-1, block_size, self.row_width)
++
++    def bind_source_cache(self, kv_cache: torch.Tensor) -> None:
++        flat = kv_cache.reshape(-1, kv_cache.shape[-1])
++        if self._host_cache is not None and (
++            self._host_cache.data_ptr() == flat.data_ptr()
++            and self._host_cache.shape == flat.shape
++        ):
++            return
++        if kv_cache.dtype != self.kv_dtype or kv_cache.shape[-1] != self.row_width:
++            raise ValueError(
++                "HiSparse coordinator bound to a KV cache with mismatched "
++                f"layout: expected ({self.row_width}, {self.kv_dtype}), got "
++                f"({kv_cache.shape[-1]}, {kv_cache.dtype})."
++            )
++        if kv_cache.device.type != "cpu":
++            raise ValueError(
++                f"HiSparse requires a host-resident KV pool; got {kv_cache.device}."
++            )
++        if self._use_compiled_ops and not (
++            kv_cache.is_pinned()
++            or _covers_registered_host_range(kv_cache.data_ptr(), kv_cache.nbytes)
++        ):
++            raise ValueError(
++                "The CUDA HiSparse kernel requires pinned host-resident KV memory."
++            )
++        self._host_cache = flat
++        self.reset_hot_state()
++
++    def reset_hot_state(self) -> None:
++        if self.device_global_indices is None:
++            return
++        assert self.lru_slots is not None and self._lru_init is not None
++        self.device_global_indices.fill_(-1)
++        self.lru_slots.copy_(self._lru_init.expand_as(self.lru_slots))
++
++    def reset_hot_rows(self, rows: torch.Tensor) -> None:
++        if self.device_global_indices is None:
++            return
++        assert self.lru_slots is not None and self._lru_init is not None
++        valid = rows[(rows >= 0) & (rows < self.max_num_reqs)].to(torch.long)
++        if valid.numel() == 0:
++            return
++        self.device_global_indices[valid] = -1
++        self.lru_slots[valid] = self._lru_init
++
++    def invalidate_slots(self, slots: torch.Tensor) -> None:
++        if self._host_cache is None or self.device_global_indices is None:
++            return
++        slots = slots.to(device=self.device, dtype=torch.int32)
++        stale = torch.isin(self.device_global_indices, slots)
++        self.device_global_indices[stale] = -1
++
++    def _backup_rows(
++        self,
++        src_cache: torch.Tensor,
++        src_indices: torch.Tensor,
++        dst_slots: torch.Tensor,
++    ) -> None:
++        assert self._host_cache is not None
++        if self._use_compiled_ops:
++            torch.ops._C_cache_ops.hisparse_backup(
++                src_cache, src_indices, self._host_cache, dst_slots
++            )
++        else:
++            torch_hisparse_backup(src_cache, src_indices, self._host_cache, dst_slots)
++
++    def write_raw_rows(
++        self,
++        rows: torch.Tensor,
++        kv_cache: torch.Tensor,
++        slot_mapping: torch.Tensor,
++        *,
++        reserve_newest: bool,
++    ) -> None:
++        """Write already-formatted rows to host and optionally reserved slots."""
++        if kv_cache.numel() == 0:
++            return
++        self.bind_source_cache(kv_cache)
++        row_limit = self.max_num_reqs if reserve_newest else rows.shape[0]
++        count = min(rows.shape[0], slot_mapping.numel(), row_limit)
++        if count == 0:
++            return
++        rows = rows[:count].reshape(count, self.row_width).contiguous()
++        global_slots = slot_mapping.reshape(-1)[:count].to(torch.long)
++        if reserve_newest:
++            hot_slots = self._newest_hot_slots[:count]
++            self.hot_cache.index_copy_(0, hot_slots, rows)
++            self._backup_rows(self.hot_cache, hot_slots, global_slots)
++        else:
++            src = torch.arange(count, dtype=torch.long, device=rows.device)
++            self._backup_rows(rows, src, global_slots)
++
++    def write_newest_rows(
++        self,
++        kv_c_normed: torch.Tensor,
++        k_pe: torch.Tensor,
++        kv_cache: torch.Tensor,
++        slot_mapping: torch.Tensor,
++        kv_cache_dtype: str,
++        k_scale: torch.Tensor,
++    ) -> None:
++        if kv_cache_dtype == "fp8_ds_mla":
++            from vllm import _custom_ops as ops
++
++            self.bind_source_cache(kv_cache)
++            count = min(kv_c_normed.shape[0], slot_mapping.numel(), self.max_num_reqs)
++            newest_slots = self._newest_hot_slots[:count]
++            ops.concat_and_cache_mla(
++                kv_c_normed[:count],
++                k_pe[:count].squeeze(1),
++                self.hot_cache.view(-1, 1, self.row_width),
++                newest_slots,
++                kv_cache_dtype=kv_cache_dtype,
++                scale=k_scale,
++            )
++            self._backup_rows(
++                self.hot_cache,
++                newest_slots,
++                slot_mapping[:count].to(torch.long),
++            )
++            return
++        rows = torch.cat([kv_c_normed, k_pe.squeeze(1)], dim=-1)
++        self.write_raw_rows(rows, kv_cache, slot_mapping, reserve_newest=True)
++
++    def write_rows_to_host(
++        self,
++        kv_c_normed: torch.Tensor,
++        k_pe: torch.Tensor,
++        kv_cache: torch.Tensor,
++        slot_mapping: torch.Tensor,
++        kv_cache_dtype: str,
++        k_scale: torch.Tensor,
++    ) -> None:
++        if kv_cache_dtype == "fp8_ds_mla":
++            from vllm import _custom_ops as ops
++
++            count = min(kv_c_normed.shape[0], slot_mapping.numel())
++            rows = torch.empty(
++                (count, self.row_width), dtype=self.kv_dtype, device=self.device
++            )
++            ops.concat_and_cache_mla(
++                kv_c_normed[:count],
++                k_pe[:count].squeeze(1),
++                rows.view(-1, 1, self.row_width),
++                torch.arange(count, dtype=torch.long, device=self.device),
++                kv_cache_dtype=kv_cache_dtype,
++                scale=k_scale,
++            )
++        else:
++            rows = torch.cat([kv_c_normed, k_pe.squeeze(1)], dim=-1)
++        self.write_raw_rows(rows, kv_cache, slot_mapping, reserve_newest=False)
++
++    def swap_in(
++        self,
++        *,
++        kv_cache: torch.Tensor,
++        req_id_per_token: torch.Tensor,
++        block_table: torch.Tensor,
++        topk_indices: torch.Tensor,
++        block_size: int,
++        slot_mapping: torch.Tensor | None,
++        return_valid_counts: bool = False,
++        produce_plan: bool = False,
++    ) -> (
++        tuple[torch.Tensor, torch.Tensor]
++        | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
++    ):
++        if self.device_global_indices is None or self.lru_slots is None:
++            raise RuntimeError("A shared HiSparse layer cannot resolve its own LRU.")
++        if topk_indices.ndim == 3 and topk_indices.shape[1] == 1:
++            topk_indices = topk_indices.squeeze(1)
++        num_tokens, top_k = topk_indices.shape
++        if top_k > self.config.device_buffer_size:
++            raise ValueError(
++                f"HiSparse top_k {top_k} exceeds device_buffer_size "
++                f"{self.config.device_buffer_size}."
++            )
++        if num_tokens > self.max_num_reqs:
++            raise ValueError(
++                f"HiSparse got {num_tokens} rows, max_num_reqs is {self.max_num_reqs}."
++            )
++        self.bind_source_cache(kv_cache)
++        converted = convert_req_index_to_global_index(
++            req_id_per_token,
++            block_table,
++            topk_indices,
++            block_size,
++            return_valid_counts=return_valid_counts,
++        )
++        if return_valid_counts:
++            global_indices, valid_counts = converted
++        else:
++            assert isinstance(converted, torch.Tensor)
++            global_indices = converted
++            valid_counts = None
++
++        newest_global = (
++            slot_mapping[:num_tokens].to(device=self.device, dtype=torch.int32)
++            if slot_mapping is not None
++            else None
++        )
++        if produce_plan:
++            self._plan.global_indices[:num_tokens].copy_(global_indices)
++            hot_indices = self._plan.hot_indices[:num_tokens]
++            miss_mask = self._plan.miss_mask[:num_tokens]
++        else:
++            hot_indices = torch.full_like(global_indices, -1)
++            miss_mask = None
++
++        if self._use_compiled_ops:
++            torch.ops._C_cache_ops.hisparse_swap_in(
++                self._host_cache,
++                self.hot_cache,
++                global_indices,
++                newest_global,
++                hot_indices,
++                self.device_global_indices,
++                self.lru_slots,
++                self.num_real_reqs,
++                self.region_stride,
++                miss_mask,
++                self._swap_stats,
++            )
++        else:
++            torch_hisparse_swap_in(
++                self._host_cache,
++                self.hot_cache,
++                global_indices,
++                newest_global,
++                hot_indices,
++                self.device_global_indices,
++                self.lru_slots,
++                self.num_real_reqs,
++                self.region_stride,
++                self.config.device_buffer_size,
++                miss_mask,
++                self._swap_stats,
++            )
++
++        if produce_plan:
++            self._plan.valid_counts = valid_counts
++        if valid_counts is None:
++            return self.hot_cache_paged(block_size), hot_indices
++        return self.hot_cache_paged(block_size), hot_indices, valid_counts
++
++    def _gather_plan_into(self, num_tokens: int) -> None:
++        assert self._host_cache is not None
++        if self._use_compiled_ops:
++            torch.ops._C_cache_ops.hisparse_gather_plan(
++                self._host_cache,
++                self.hot_cache,
++                self._plan.global_indices[:num_tokens],
++                self._plan.hot_indices[:num_tokens],
++                self._plan.miss_mask[:num_tokens],
++                self.num_real_reqs,
++            )
++        else:
++            torch_hisparse_gather_plan(
++                self._host_cache,
++                self.hot_cache,
++                self._plan.global_indices[:num_tokens],
++                self._plan.hot_indices[:num_tokens],
++                self._plan.miss_mask[:num_tokens],
++                self.num_real_reqs,
++            )
++
++    def apply_plan(
++        self,
++        *,
++        kv_cache: torch.Tensor,
++        block_size: int,
++        num_tokens: int,
++        return_valid_counts: bool = False,
++    ) -> (
++        tuple[torch.Tensor, torch.Tensor]
++        | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
++    ):
++        self.bind_source_cache(kv_cache)
++        self._gather_plan_into(num_tokens)
++        hot_indices = self._plan.hot_indices[:num_tokens]
++        if return_valid_counts:
++            if self._plan.valid_counts is None:
++                raise RuntimeError("HiSparse shared plan has no valid-count tensor.")
++            return (
++                self.hot_cache_paged(block_size),
++                hot_indices,
++                self._plan.valid_counts[:num_tokens],
++            )
++        return self.hot_cache_paged(block_size), hot_indices
++
++
++def _default_device() -> torch.device:
++    if torch.cuda.is_available():
++        return torch.device("cuda", torch.cuda.current_device())
++    npu = getattr(torch, "npu", None)
++    if npu is not None and npu.is_available():
++        return torch.device("npu", npu.current_device())
++    return torch.device("cpu")
++
++
++def create_hisparse_coordinator(
++    vllm_config: VllmConfig,
++    model_top_k: int,
++    *,
++    row_width: int,
++    kv_dtype: torch.dtype,
++    device: torch.device | str | None = None,
++) -> HiSparseCoordinator | None:
++    config = HiSparseConfig.from_vllm_config(vllm_config, model_top_k)
++    if config is None:
++        return None
++
++    hf_config = vllm_config.model_config.hf_config
++    if not hasattr(hf_config, "index_topk"):
++        raise ValueError("HiSparse is only supported for DSA models with index_topk.")
++    if getattr(hf_config, "compress_ratios", None):
++        raise ValueError(
++            "This HiSparse path targets GLM-5/DeepSeek-V3.2 DSA, not "
++            "compressed DeepSeek-V4 caches."
++        )
++    if device is None:
++        device = _default_device()
++
++    coordinator = HiSparseCoordinator(
++        config=config,
++        max_num_reqs=vllm_config.scheduler_config.max_num_seqs,
++        row_width=row_width,
++        kv_dtype=kv_dtype,
++        device=device,
++    )
++    hot_bytes = coordinator.hot_cache.nbytes
++    num_layers = vllm_config.model_config.get_num_layers(vllm_config.parallel_config)
++    total_memory = None
++    try:
++        if coordinator.device.type == "cuda":
++            total_memory = torch.cuda.get_device_properties(
++                coordinator.device
++            ).total_memory
++        elif coordinator.device.type == "npu":
++            total_memory = torch.npu.get_device_properties(  # type: ignore[attr-defined]
++                coordinator.device
++            ).total_memory
++    except (AttributeError, RuntimeError):
++        total_memory = None
++    if (
++        total_memory is not None
++        and num_layers * hot_bytes > HOT_BUFFER_DEVICE_WARN_FRACTION * total_memory
++    ):
++        logger.warning_once(
++            "HiSparse hot buffers need %.1f GiB (%d layers x max_num_seqs=%d "
++            "x device_buffer_size=%d); lower max_num_seqs if model loading OOMs.",
++            num_layers * hot_bytes / 2**30,
++            num_layers,
++            vllm_config.scheduler_config.max_num_seqs,
++            config.device_buffer_size,
++        )
++    logger.info_once(
++        "Enabled HiSparse host-resident sparse MLA: top_k=%d, "
++        "device_buffer_size=%d, host_pool_gib=%s, backend=%s.",
++        config.top_k,
++        config.device_buffer_size,
++        config.host_pool_gib,
++        "native CUDA" if coordinator._use_compiled_ops else "PyTorch fallback",
++    )
++    return coordinator
+diff --git a/vllm/v1/attention/backends/mla/indexer.py b/vllm/v1/attention/backends/mla/indexer.py
+index 2870ec9a1..809c14df1 100644
+--- a/vllm/v1/attention/backends/mla/indexer.py
++++ b/vllm/v1/attention/backends/mla/indexer.py
+@@ -48,9 +48,10 @@ def _prepare_uniform_decode_kernel(
+     req_id = idx // max_decode_len
+     local_idx = idx % max_decode_len
+ 
+-    # Compute number of KVs attended to by this token.
++    # Clamp DP/graph-padding rows to zero. A negative value is consumed as
++    # uint32 by some top-k kernels and otherwise becomes a huge OOB length.
+     seq_len = tl.load(seq_lens_ptr + req_id)
+-    per_token_seq_len = seq_len - max_decode_len + local_idx + 1
++    per_token_seq_len = tl.maximum(seq_len - max_decode_len + local_idx + 1, 0)
+     tl.store(decode_seq_lens_ptr + idx, per_token_seq_len)
+ 
+     # Copy block table row.
+@@ -460,7 +461,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+                     - max_decode_len
+                     + 1
+                     + self.offsets_buffer[:max_decode_len]
+-                )
++                ).clamp_(min=0)
+                 seq_lens = seq_lens_buffer
+             return seq_lens, block_table, decode_lens, num_decodes, requires_padding
+ 
+diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
+index 7f3a5e4fd..add2dc8a2 100644
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -1233,6 +1233,51 @@ def _get_kv_cache_config_deepseek_v4(
+     return num_blocks, kv_cache_tensors
+ 
+ 
++def _is_hisparse_host_layer(layer_name: str) -> bool:
++    """Whether an upstream sparse-MLA cache layer is host resident."""
++    return ".indexer" not in layer_name
++
++
++def _hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int | None:
++    from vllm.v1.attention.backends.mla.hisparse import HiSparseConfig
++
++    if vllm_config.attention_config.hisparse_config is None:
++        return None
++    config = HiSparseConfig.from_vllm_config(
++        vllm_config, vllm_config.model_config.hf_config.index_topk
++    )
++    assert config is not None
++    return int(config.host_pool_gib * 2**30)
++
++
++def _hisparse_gpu_host_usage_split(
++    vllm_config: VllmConfig,
++    kv_cache_groups: list[KVCacheGroupSpec],
++) -> tuple[int, int] | None:
++    """Return max-length ``(device_bytes, host_bytes)`` when applicable."""
++    if vllm_config.attention_config.hisparse_config is None:
++        return None
++    if not (
++        len(kv_cache_groups) == 1
++        and isinstance(kv_cache_groups[0].kv_cache_spec, UniformTypeKVCacheSpecs)
++    ):
++        return None
++    per_layer_specs = kv_cache_groups[0].kv_cache_spec.kv_cache_specs
++    host_bytes = sum(
++        spec.max_memory_usage_bytes(vllm_config)
++        for name, spec in per_layer_specs.items()
++        if _is_hisparse_host_layer(name)
++    )
++    if host_bytes == 0:
++        return None
++    device_bytes = sum(
++        spec.max_memory_usage_bytes(vllm_config)
++        for name, spec in per_layer_specs.items()
++        if not _is_hisparse_host_layer(name)
++    )
++    return device_bytes, host_bytes
++
++
+ def get_kv_cache_config_from_groups(
+     vllm_config: VllmConfig,
+     kv_cache_groups: list[KVCacheGroupSpec],
+@@ -1265,10 +1310,60 @@ def get_kv_cache_config_from_groups(
+         # Special case: all layers have the same type of KV cache but with
+         # different hidden sizes. Allocate different amount of memory for each
+         # layer based on its hidden size.
+-        num_blocks = (
+-            available_memory // kv_cache_groups[0].kv_cache_spec.page_size_bytes
+-        )
+-        num_blocks = may_override_num_blocks(vllm_config, num_blocks)
++        host_budget = _hisparse_host_pool_bytes(vllm_config)
++        if host_budget is None:
++            num_blocks = (
++                available_memory // kv_cache_groups[0].kv_cache_spec.page_size_bytes
++            )
++            num_blocks = may_override_num_blocks(vllm_config, num_blocks)
++        else:
++            specs = kv_cache_groups[0].kv_cache_spec.kv_cache_specs
++            host_page = sum(
++                spec.page_size_bytes
++                for name, spec in specs.items()
++                if _is_hisparse_host_layer(name)
++            )
++            device_page = sum(
++                spec.page_size_bytes
++                for name, spec in specs.items()
++                if not _is_hisparse_host_layer(name)
++            )
++            if host_page <= 0:
++                raise ValueError(
++                    "HiSparse did not find any host-resident MLA KV layers."
++                )
++            num_blocks = host_budget // host_page
++            if device_page > 0:
++                num_blocks = min(num_blocks, available_memory // device_page)
++            num_blocks = may_override_num_blocks(vllm_config, num_blocks)
++            if num_blocks <= 0:
++                raise ValueError(
++                    "HiSparse has no allocatable KV blocks: "
++                    f"host_budget={host_budget / 2**30:.2f} GiB, "
++                    f"host_page={host_page / 2**20:.2f} MiB, "
++                    f"device_page={device_page / 2**20:.2f} MiB."
++                )
++            max_len_blocks = cdiv(
++                kv_cache_groups[0].kv_cache_spec.max_memory_usage_bytes(vllm_config),
++                kv_cache_groups[0].kv_cache_spec.page_size_bytes,
++            )
++            if (
++                vllm_config.cache_config.num_gpu_blocks_override is None
++                and max_len_blocks > num_blocks
++            ):
++                raise ValueError(
++                    "HiSparse host/device pools cannot hold one max_model_len "
++                    f"request: need {max_len_blocks} blocks, have "
++                    f"{num_blocks}. Increase host_pool_gib/device memory or "
++                    "lower max_model_len."
++                )
++            logger.info(
++                "HiSparse KV capacity: %.1f GiB host, %.1f GiB device, "
++                "%d logical blocks.",
++                num_blocks * host_page / 2**30,
++                num_blocks * device_page / 2**30,
++                num_blocks,
++            )
+         per_layer_specs = kv_cache_groups[0].kv_cache_spec.kv_cache_specs
+         kv_cache_tensors = [
+             KVCacheTensor(
+@@ -1756,6 +1851,9 @@ def _max_memory_usage_bytes_from_groups(
+         kv_cache_groups[0].kv_cache_spec, UniformTypeKVCacheSpecs
+     ):
+         # UniformTypeKVCacheSpecs special case (single group, per-layer specs)
++        split = _hisparse_gpu_host_usage_split(vllm_config, kv_cache_groups)
++        if split is not None:
++            return split[0]
+         per_layer_specs = kv_cache_groups[0].kv_cache_spec.kv_cache_specs
+         return sum(
+             spec.max_memory_usage_bytes(vllm_config)
+@@ -1811,9 +1909,21 @@ def _estimate_max_model_len_from_groups(
+     Returns 0 if even 1 token doesn't fit.
+     """
+     original_max = vllm_config.model_config.max_model_len
++    hisparse_host_budget = (
++        _hisparse_host_pool_bytes(vllm_config)
++        if _hisparse_gpu_host_usage_split(vllm_config, kv_cache_groups) is not None
++        else None
++    )
+ 
+     def fits(model_len: int) -> bool:
+         vllm_config.model_config.max_model_len = model_len
++        if hisparse_host_budget is not None:
++            split = _hisparse_gpu_host_usage_split(vllm_config, kv_cache_groups)
++            assert split is not None
++            device_bytes, host_bytes = split
++            return (
++                device_bytes <= available_memory and host_bytes <= hisparse_host_budget
++            )
+         return (
+             _max_memory_usage_bytes_from_groups(vllm_config, kv_cache_groups)
+             <= available_memory
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index d51bf2284..639b268d4 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -1113,6 +1113,55 @@ class GPUModelRunner(
+             self.async_output_copy_stream = stream
+         return stream
+ 
++    def _hisparse_host_resident_layers(self) -> set[str]:
++        if self.vllm_config.attention_config.hisparse_config is None:
++            return set()
++        return {
++            name
++            for name, layer in self.compilation_config.static_forward_context.items()
++            if getattr(
++                getattr(layer, "impl", None),
++                "hisparse_coordinator",
++                None,
++            )
++            is not None
++        }
++
++    def _hisparse_invalidate_new_request_blocks(
++        self, scheduler_output: "SchedulerOutput"
++    ) -> None:
++        if self.vllm_config.attention_config.hisparse_config is None:
++            return
++        block_ids: list[int] = []
++        for new_req in scheduler_output.scheduled_new_reqs:
++            block_ids.extend(new_req.block_ids[0])
++        for new_block_ids in scheduler_output.scheduled_cached_reqs.new_block_ids:
++            if new_block_ids is not None:
++                block_ids.extend(new_block_ids[0])
++        if not block_ids:
++            return
++        from vllm.v1.attention.backends.mla.hisparse import invalidate_blocks
++
++        invalidate_blocks(
++            self.compilation_config.static_forward_context,
++            block_ids,
++            self.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size,
++        )
++
++    def _hisparse_reset_batch_rows(self, row_ids: list[int]) -> None:
++        if self.vllm_config.attention_config.hisparse_config is None:
++            return
++        from vllm.v1.attention.backends.mla.hisparse import reset_rows
++
++        reset_rows(self.compilation_config.static_forward_context, row_ids)
++
++    def _hisparse_set_num_real_reqs(self, num_reqs: int) -> None:
++        if self.vllm_config.attention_config.hisparse_config is None:
++            return
++        from vllm.v1.attention.backends.mla.hisparse import set_num_real_reqs
++
++        set_num_real_reqs(num_reqs)
++
+     def _update_states(self, scheduler_output: "SchedulerOutput") -> Callable | None:
+         """Update the cached states and the persistent batch with the scheduler
+         output.
+@@ -1130,6 +1179,7 @@ class GPUModelRunner(
+         self.late_interaction_runner.on_requests_finished(
+             scheduler_output.finished_req_ids
+         )
++        self._hisparse_invalidate_new_request_blocks(scheduler_output)
+         # Remove the finished requests from the persistent batch.
+         # NOTE(woosuk): There could be an edge case where finished_req_ids and
+         # scheduled_req_ids overlap. This happens when a request is aborted and
+@@ -1434,6 +1484,13 @@ class GPUModelRunner(
+         self.input_batch.condense()
+         # Allow attention backend to reorder the batch, potentially
+         self._may_reorder_batch(scheduler_output)
++        if reqs_to_add:
++            self._hisparse_reset_batch_rows(
++                [
++                    self.input_batch.req_id_to_index[request.req_id]
++                    for request in reqs_to_add
++                ]
++            )
+         # Refresh batch metadata with any pending updates.
+         self.input_batch.refresh_metadata()
+ 
+@@ -4205,6 +4262,8 @@ class GPUModelRunner(
+             self.model_config.is_encoder_decoder and num_encoder_reqs > 0
+         )
+ 
++        self._hisparse_set_num_real_reqs(num_reqs)
++
+         # Run the model.
+         # Use persistent buffers for CUDA graphs.
+         # When spec decode is enabled, defer connector finalization
+@@ -6217,10 +6276,12 @@ class GPUModelRunner(
+         """Release GPU tensors (model weights, KV caches, workspace) so that
+         memory is reclaimable when running in the same process."""
+         from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
++        from vllm.v1.attention.backends.mla.hisparse import release_pinned_state
+         from vllm.v1.worker.workspace import reset_workspace_manager
+ 
+         # Calls torch.accelerator.synchronize()
+         self._cleanup_profiling_kv_cache()
++        release_pinned_state()
+         self.compilation_config.static_forward_context.clear()
+         self.model = None  # type: ignore[assignment]
+         _ROPE_DICT.clear()
+@@ -6860,13 +6921,31 @@ class GPUModelRunner(
+             dict[str, torch.Tensor]: A map between layer names to their
+             corresponding memory buffer for KV cache.
+         """
++        host_layers = self._hisparse_host_resident_layers()
++        host_bytes = 0
+         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
+         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
+-            tensor = torch.zeros(
+-                kv_cache_tensor.size, dtype=torch.int8, device=self.device
+-            )
++            if host_layers and all(
++                layer_name in host_layers for layer_name in kv_cache_tensor.shared_by
++            ):
++                tensor = torch.empty(
++                    kv_cache_tensor.size,
++                    dtype=torch.int8,
++                    device="cpu",
++                    pin_memory=is_pin_memory_available(),
++                )
++                host_bytes += kv_cache_tensor.size
++            else:
++                tensor = torch.zeros(
++                    kv_cache_tensor.size, dtype=torch.int8, device=self.device
++                )
+             for layer_name in kv_cache_tensor.shared_by:
+                 kv_cache_raw_tensors[layer_name] = tensor
++        if host_bytes:
++            logger.info(
++                "HiSparse allocated %.1f GiB of host-resident MLA KV.",
++                host_bytes / 2**30,
++            )
+ 
+         layer_names = set()
+         for group in kv_cache_config.kv_cache_groups:
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index 582c6a17c..01385fff8 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -1100,7 +1100,12 @@ class Worker(WorkerBase):
+     def shutdown(self) -> None:
+         # has_kv_transfer_group can be None during interpreter shutdown.
+         if ensure_kv_transfer_shutdown is not None:
+-            ensure_kv_transfer_shutdown()
++            try:
++                ensure_kv_transfer_shutdown()
++            except Exception:
++                logger.exception(
++                    "KV-transfer shutdown failed; continuing worker teardown."
++                )
+         if self.profiler is not None:
+             self.profiler.shutdown()
+ 

@@ -50,6 +50,11 @@ class AttentionConfig:
     use_fp4_indexer_cache: bool = False
     """If set, use fp4 indexer cache for dsv32 family model (not support yet)"""
 
+    hisparse_config: dict[str, Any] | None = None
+    """Enable host-resident sparse-MLA KV with per-request device hot buffers.
+    ``host_pool_gib`` is required and is the per-rank host budget;
+    ``device_buffer_size`` defaults to twice the model's ``index_topk``."""
+
     use_non_causal: bool = False
     """Whether to use non-causal (bidirectional) attention."""
 

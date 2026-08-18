@@ -1233,6 +1233,51 @@ def _get_kv_cache_config_deepseek_v4(
     return num_blocks, kv_cache_tensors
 
 
+def _is_hisparse_host_layer(layer_name: str) -> bool:
+    """Whether an upstream sparse-MLA cache layer is host resident."""
+    return ".indexer" not in layer_name
+
+
+def _hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int | None:
+    from vllm.v1.attention.backends.mla.hisparse import HiSparseConfig
+
+    if vllm_config.attention_config.hisparse_config is None:
+        return None
+    config = HiSparseConfig.from_vllm_config(
+        vllm_config, vllm_config.model_config.hf_config.index_topk
+    )
+    assert config is not None
+    return int(config.host_pool_gib * 2**30)
+
+
+def _hisparse_gpu_host_usage_split(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> tuple[int, int] | None:
+    """Return max-length ``(device_bytes, host_bytes)`` when applicable."""
+    if vllm_config.attention_config.hisparse_config is None:
+        return None
+    if not (
+        len(kv_cache_groups) == 1
+        and isinstance(kv_cache_groups[0].kv_cache_spec, UniformTypeKVCacheSpecs)
+    ):
+        return None
+    per_layer_specs = kv_cache_groups[0].kv_cache_spec.kv_cache_specs
+    host_bytes = sum(
+        spec.max_memory_usage_bytes(vllm_config)
+        for name, spec in per_layer_specs.items()
+        if _is_hisparse_host_layer(name)
+    )
+    if host_bytes == 0:
+        return None
+    device_bytes = sum(
+        spec.max_memory_usage_bytes(vllm_config)
+        for name, spec in per_layer_specs.items()
+        if not _is_hisparse_host_layer(name)
+    )
+    return device_bytes, host_bytes
+
+
 def get_kv_cache_config_from_groups(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
@@ -1265,10 +1310,60 @@ def get_kv_cache_config_from_groups(
         # Special case: all layers have the same type of KV cache but with
         # different hidden sizes. Allocate different amount of memory for each
         # layer based on its hidden size.
-        num_blocks = (
-            available_memory // kv_cache_groups[0].kv_cache_spec.page_size_bytes
-        )
-        num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+        host_budget = _hisparse_host_pool_bytes(vllm_config)
+        if host_budget is None:
+            num_blocks = (
+                available_memory // kv_cache_groups[0].kv_cache_spec.page_size_bytes
+            )
+            num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+        else:
+            specs = kv_cache_groups[0].kv_cache_spec.kv_cache_specs
+            host_page = sum(
+                spec.page_size_bytes
+                for name, spec in specs.items()
+                if _is_hisparse_host_layer(name)
+            )
+            device_page = sum(
+                spec.page_size_bytes
+                for name, spec in specs.items()
+                if not _is_hisparse_host_layer(name)
+            )
+            if host_page <= 0:
+                raise ValueError(
+                    "HiSparse did not find any host-resident MLA KV layers."
+                )
+            num_blocks = host_budget // host_page
+            if device_page > 0:
+                num_blocks = min(num_blocks, available_memory // device_page)
+            num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+            if num_blocks <= 0:
+                raise ValueError(
+                    "HiSparse has no allocatable KV blocks: "
+                    f"host_budget={host_budget / 2**30:.2f} GiB, "
+                    f"host_page={host_page / 2**20:.2f} MiB, "
+                    f"device_page={device_page / 2**20:.2f} MiB."
+                )
+            max_len_blocks = cdiv(
+                kv_cache_groups[0].kv_cache_spec.max_memory_usage_bytes(vllm_config),
+                kv_cache_groups[0].kv_cache_spec.page_size_bytes,
+            )
+            if (
+                vllm_config.cache_config.num_gpu_blocks_override is None
+                and max_len_blocks > num_blocks
+            ):
+                raise ValueError(
+                    "HiSparse host/device pools cannot hold one max_model_len "
+                    f"request: need {max_len_blocks} blocks, have "
+                    f"{num_blocks}. Increase host_pool_gib/device memory or "
+                    "lower max_model_len."
+                )
+            logger.info(
+                "HiSparse KV capacity: %.1f GiB host, %.1f GiB device, "
+                "%d logical blocks.",
+                num_blocks * host_page / 2**30,
+                num_blocks * device_page / 2**30,
+                num_blocks,
+            )
         per_layer_specs = kv_cache_groups[0].kv_cache_spec.kv_cache_specs
         kv_cache_tensors = [
             KVCacheTensor(
@@ -1756,6 +1851,9 @@ def _max_memory_usage_bytes_from_groups(
         kv_cache_groups[0].kv_cache_spec, UniformTypeKVCacheSpecs
     ):
         # UniformTypeKVCacheSpecs special case (single group, per-layer specs)
+        split = _hisparse_gpu_host_usage_split(vllm_config, kv_cache_groups)
+        if split is not None:
+            return split[0]
         per_layer_specs = kv_cache_groups[0].kv_cache_spec.kv_cache_specs
         return sum(
             spec.max_memory_usage_bytes(vllm_config)
@@ -1811,9 +1909,21 @@ def _estimate_max_model_len_from_groups(
     Returns 0 if even 1 token doesn't fit.
     """
     original_max = vllm_config.model_config.max_model_len
+    hisparse_host_budget = (
+        _hisparse_host_pool_bytes(vllm_config)
+        if _hisparse_gpu_host_usage_split(vllm_config, kv_cache_groups) is not None
+        else None
+    )
 
     def fits(model_len: int) -> bool:
         vllm_config.model_config.max_model_len = model_len
+        if hisparse_host_budget is not None:
+            split = _hisparse_gpu_host_usage_split(vllm_config, kv_cache_groups)
+            assert split is not None
+            device_bytes, host_bytes = split
+            return (
+                device_bytes <= available_memory and host_bytes <= hisparse_host_budget
+            )
         return (
             _max_memory_usage_bytes_from_groups(vllm_config, kv_cache_groups)
             <= available_memory

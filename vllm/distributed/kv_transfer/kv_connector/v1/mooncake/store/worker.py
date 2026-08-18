@@ -19,6 +19,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
@@ -382,15 +383,16 @@ class KVTransferThread(threading.Thread):
     def run(self):
         self.ready_event.set()
         while True:
+            request_data = self.request_queue.get()
             try:
-                request_data = self.request_queue.get()
                 if request_data is None:
                     logger.warning("Received a None request!")
-                    self.request_queue.task_done()
                     continue
                 self._handle_request(request_data)
             except Exception as e:
                 logger.error("Error in %s: %s", self.name, e)
+            finally:
+                self.request_queue.task_done()
 
     def _handle_request(self, req_meta: Any):
         pass
@@ -501,6 +503,15 @@ class KVCacheStoreSendingThread(KVTransferThread):
         return True
 
     def _handle_request(self, req_meta: ReqMeta):
+        req_id = req_meta.req_id
+        if req_id not in self.stored_requests:
+            return
+        try:
+            self._handle_request_impl(req_meta)
+        finally:
+            self.dec_stored_request(req_id)
+
+    def _handle_request_impl(self, req_meta: ReqMeta):
         # Cache hits are always a multiple of ``lcm_block_size`` tokens
         lcm_block_size = self.coord.lcm_block_size
         token_len = req_meta.token_len_chunk // lcm_block_size * lcm_block_size
@@ -508,12 +519,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         req_id = req_meta.req_id
         current_event = req_meta.current_event
 
-        if req_id not in self.stored_requests:
-            self.request_queue.task_done()
-            return
         if token_len == 0:
-            self.dec_stored_request(req_id)
-            self.request_queue.task_done()
             return
         if self._should_skip_request(req_id):
             logger.debug(
@@ -521,8 +527,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 "is under pressure",
                 req_id,
             )
-            self.dec_stored_request(req_id)
-            self.request_queue.task_done()
             return
 
         # Within each lcm region only per-spec relevant chunks are loaded
@@ -690,9 +694,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
         if self.enable_kv_event and stored_events:
             self.update_kv_event(stored_events)
 
-        self.dec_stored_request(req_id)
-        self.request_queue.task_done()
-
 
 class KVCacheStoreRecvingThread(KVTransferThread):
     """Background thread for loading KV cache blocks from the store."""
@@ -812,7 +813,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                         self.disk_offload_buffer_budget_bytes,
                     )
                     self.set_finished_request(req_id)
-                    self.request_queue.task_done()
                     return
                 load_batches = []
                 block_id_offset = 0
@@ -890,7 +890,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             )
 
         self.set_finished_request(req_id)
-        self.request_queue.task_done()
 
 
 # ============================================================
@@ -938,6 +937,9 @@ class MooncakeStoreWorker:
             "load_async", True
         )
         self.cache_config = vllm_config.cache_config
+        self._hisparse_enabled = (
+            vllm_config.attention_config.hisparse_config is not None
+        )
         self.original_block_size = self.cache_config.block_size
         self.block_size, self.hash_block_size = resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
@@ -1104,6 +1106,11 @@ class MooncakeStoreWorker:
         existing stride-based logic in register_kv_caches() produces
         the correct single-segment result (block_len = page_size * num_layers).
         """
+        if self._hisparse_enabled:
+            raise ValueError(
+                "HiSparse is incompatible with cross-layer packed KV: MLA "
+                "rows live in host memory while indexer rows remain on device."
+            )
         self.register_kv_caches({"__cross_layer__": kv_cache})
 
     def register_kv_caches(
@@ -1129,6 +1136,7 @@ class MooncakeStoreWorker:
         seen_ptrs: set[int] = set()
         addrs: list[int] = []
         block_lens: list[int] = []
+        mem_kinds: list[str] = []
 
         for value in kv_caches.values():
             cache = _repr_tensor(value)
@@ -1138,14 +1146,13 @@ class MooncakeStoreWorker:
                 continue
             seen_ptrs.add(base_addr)
             region_len = cache_storage.nbytes()
+            mem_kind = "host" if cache.device.type == "cpu" else "device"
 
             ret = self.store.register_buffer(base_addr, region_len)
             if ret != 0:
-                logger.error(
-                    "register_buffer failed for addr %#x len %d: %d",
-                    base_addr,
-                    region_len,
-                    ret,
+                raise RuntimeError(
+                    f"Mooncake register_buffer failed for addr "
+                    f"{base_addr:#x} len {region_len} ({mem_kind}): {ret}"
                 )
 
             # Detect layout via stride: a dim whose byte-stride exceeds
@@ -1161,17 +1168,23 @@ class MooncakeStoreWorker:
                 # Blocks-first layout (FlashInfer / MLA): one segment.
                 addrs.append(base_addr)
                 block_lens.append(page_size_bytes)
+                mem_kinds.append(mem_kind)
             else:
                 # K/V-first layout (FlashAttn / ROCm): split segments.
                 seg_stride = cache.stride(outer_dims[0]) * el
                 for idx in range(cache.shape[outer_dims[0]]):
                     addrs.append(base_addr + idx * seg_stride)
                     block_lens.append(seg_stride // self.num_blocks)
+                    mem_kinds.append(mem_kind)
 
+        num_host = sum(kind == "host" for kind in mem_kinds)
         logger.info(
-            "Registered KV caches: num_groups=%d, num_segments=%d, num_blocks=%d",
+            "Registered KV caches: num_groups=%d, num_segments=%d "
+            "(host=%d, device=%d), num_blocks=%d",
             len(self.token_dbs),
             len(addrs),
+            num_host,
+            len(addrs) - num_host,
             self.num_blocks,
         )
 
@@ -1416,6 +1429,37 @@ class MooncakeStoreWorker:
         if self.enable_kv_events and self.kv_send_thread is not None:
             return self.kv_send_thread.get_kv_events()
         return []
+
+    def close(self) -> None:
+        """Drain queued transfers and close registered store buffers."""
+        store = getattr(self, "store", None)
+        if store is None:
+            return
+        self.store = None
+        deadline = time.monotonic() + 5.0
+        for thread in (self.kv_send_thread, self.kv_recv_thread):
+            if thread is None:
+                continue
+            while thread.request_queue.unfinished_tasks and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if thread.request_queue.unfinished_tasks:
+                logger.warning(
+                    "Mooncake store %s still has %d in-flight requests at "
+                    "close; closing anyway.",
+                    thread.name,
+                    thread.request_queue.unfinished_tasks,
+                )
+        try:
+            store.close()
+        except Exception as exc:
+            logger.warning("Error closing MooncakeDistributedStore: %s", exc)
+
+    def __del__(self) -> None:
+        with suppress(Exception):
+            self.close()
+
+    def shutdown(self) -> None:
+        self.close()
 
 
 # ============================================================

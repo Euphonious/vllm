@@ -291,6 +291,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return self.connector_worker.get_kv_connector_stats()
 
+    def shutdown(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.shutdown()
+
     @classmethod
     def build_kv_connector_stats(
         cls, data: dict[str, Any] | None = None

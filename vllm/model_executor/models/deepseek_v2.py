@@ -114,6 +114,24 @@ from .utils import (
 logger = init_logger(__name__)
 
 
+def _should_skip_indexer_topk(
+    config: DeepseekV2Config | DeepseekV3Config,
+    layer_id: int,
+) -> bool:
+    """Whether this layer reuses the preceding IndexCache top-k result."""
+    indexer_types = getattr(config, "indexer_types", None)
+    if indexer_types is not None and 0 <= layer_id < len(indexer_types):
+        return str(indexer_types[layer_id]).lower() in ("s", "shared")
+
+    pattern = getattr(config, "index_topk_pattern", None)
+    if pattern is not None and 0 <= layer_id < len(pattern):
+        return str(pattern[layer_id]).lower() in ("s", "shared")
+
+    freq = max(int(getattr(config, "index_topk_freq", 1)), 1)
+    offset = int(getattr(config, "index_skip_topk_offset", 2))
+    return max(layer_id - offset + 1, 0) % freq != 0
+
+
 class DeepseekAttention(nn.Module):
     """Normal MHA implementation used by Deepseek v1."""
 
@@ -1008,15 +1026,8 @@ class DeepseekV2MLAAttention(nn.Module):
             # token selection computations in sparse attention.
             use_index_cache = getattr(config, "use_index_cache", False)
             if use_index_cache:
-                # IndexCache config
-                # Refer: https://arxiv.org/abs/2603.12201 for more details.
-                _index_topk_freq = getattr(config, "index_topk_freq", 1)
-                _index_topk_pattern = getattr(config, "index_topk_pattern", None)
                 layer_id = extract_layer_index(prefix)
-                if _index_topk_pattern is None:
-                    _skip_topk = max(layer_id - 1, 0) % _index_topk_freq != 0
-                elif 0 <= layer_id < len(_index_topk_pattern):
-                    _skip_topk = _index_topk_pattern[layer_id] == "S"
+                _skip_topk = _should_skip_indexer_topk(config, layer_id)
 
         else:
             self.indexer_rope_emb = None

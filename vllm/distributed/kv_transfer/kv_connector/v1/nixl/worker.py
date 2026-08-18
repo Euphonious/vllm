@@ -365,6 +365,11 @@ class NixlConnectorWorker:
         # Number of NIXL regions. Currently one region per cache
         # (so 1 per layer for MLA, otherwise 2 per layer)
         self.num_regions = 0
+        self.region_mem_types: list[str] = []
+        self._mixed_mem_types = False
+        self._desc_is_dram_by_block_size: dict[int, np.ndarray] = {}
+        self._desc_pos_by_block_size: dict[int, np.ndarray] = {}
+        self._dram_src_handles_by_block_size: dict[int, int] = {}
 
         # nixl_prepped_dlist_handle.
         self.src_xfer_handles_by_block_size: dict[int, int] = {}
@@ -394,6 +399,10 @@ class NixlConnectorWorker:
         # Uses Queue for thread-safe cross-thread coordination with the
         # background handshake thread, matching the _ready_requests pattern.
         self._failed_recv_reqs: queue.Queue[ReqId] = queue.Queue()
+        self._pending_recv_notifs: dict[ReqId, list[tuple[str, bytes]]] = {}
+        self._failed_recv_pending: set[ReqId] = set()
+        self._failed_recv_reported: set[ReqId] = set()
+        self._failed_recv_lock = threading.Lock()
 
         # Handshake metadata of this worker for NIXL transfers.
         self.xfer_handshake_metadata: NixlHandshakePayload | None = None
@@ -828,6 +837,7 @@ class NixlConnectorWorker:
         )
 
         caches_data = []
+        region_mem_types: list[str] = []
         # With hybrid allocator, layers can share a kv cache tensor
         seen_base_addresses = []
 
@@ -928,12 +938,18 @@ class NixlConnectorWorker:
                     assert tensor_size_bytes == curr_tensor_size_bytes, (
                         "All kv cache tensors must have the same size"
                     )
-                # Need to make sure the device ID is non-negative for NIXL,
-                # Torch uses -1 to indicate CPU tensors.
-                self.device_id = max(cache.get_device(), 0)
+                # HiSparse mixes host MLA and device indexer regions.
+                if cache.device.type == "cpu":
+                    mem_type = "DRAM"
+                    region_device_id = 0
+                else:
+                    mem_type = self.nixl_memory_type
+                    region_device_id = max(cache.get_device(), 0)
+                    self.device_id = region_device_id
                 caches_data.append(
-                    (base_addr, curr_tensor_size_bytes, self.device_id, "")
+                    (base_addr, curr_tensor_size_bytes, region_device_id, "")
                 )
+                region_mem_types.append(mem_type)
 
         logger.debug(
             "Different block lengths collected: %s", set(self.block_len_per_layer)
@@ -942,6 +958,7 @@ class NixlConnectorWorker:
 
         self.kv_caches_base_addr[self.engine_id][self.tp_rank] = seen_base_addresses
         self.num_regions = len(caches_data)
+        self.region_mem_types = region_mem_types
 
         if self.transfer_topo.is_kv_layout_blocks_first:
             # NOTE (NickLucche) When FlashInfer is used, memory is registered
@@ -957,11 +974,33 @@ class NixlConnectorWorker:
         # Total local FA descriptors (boundary between FA and mamba descs).
         self.num_descs = self.num_regions * self.num_blocks
 
-        descs = self.nixl_wrapper.get_reg_descs(caches_data, self.nixl_memory_type)
-        logger.debug("Registering descs: %s", caches_data)
-        self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
-        logger.debug("Done registering descs")
-        self._registered_descs.append(descs)
+        self._mixed_mem_types = len(set(region_mem_types)) > 1
+        if self._mixed_mem_types:
+            if not self.use_mla or self._has_mamba:
+                raise ValueError(
+                    "Mixed DRAM/device NIXL registration is supported only "
+                    "for MLA models without Mamba layers."
+                )
+            if self.transfer_topo.is_kv_layout_blocks_first:
+                raise ValueError(
+                    "Mixed DRAM/device NIXL registration does not support "
+                    "blocks-first KV layouts."
+                )
+            for mem_type in sorted(set(region_mem_types)):
+                typed = [
+                    region
+                    for region, region_type in zip(caches_data, region_mem_types)
+                    if region_type == mem_type
+                ]
+                descs = self.nixl_wrapper.get_reg_descs(typed, mem_type)
+                self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+                self._registered_descs.append(descs)
+        else:
+            descs = self.nixl_wrapper.get_reg_descs(caches_data, self.nixl_memory_type)
+            logger.debug("Registering descs: %s", caches_data)
+            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+            logger.debug("Done registering descs")
+            self._registered_descs.append(descs)
 
         self.device_kv_caches = kv_caches
         self.dst_num_blocks[self.engine_id] = self.num_blocks
@@ -1219,6 +1258,44 @@ class NixlConnectorWorker:
             logger.debug("Registering local Mamba descriptors (4 regions/layer)")
             blocks_data.extend(
                 self._build_mamba_local(local_base_addresses, block_size_ratio)
+            )
+
+        if self._mixed_mem_types:
+            assert len(blocks_data) % len(self.region_mem_types) == 0
+            blocks_per_region = len(blocks_data) // len(self.region_mem_types)
+            desc_is_dram = np.array(
+                [
+                    mem_type == "DRAM"
+                    for mem_type in self.region_mem_types
+                    for _ in range(blocks_per_region)
+                ],
+                dtype=bool,
+            )
+            desc_pos = np.empty(len(desc_is_dram), dtype=np.int64)
+            dram_idx = np.where(desc_is_dram)[0]
+            device_idx = np.where(~desc_is_dram)[0]
+            desc_pos[dram_idx] = np.arange(len(dram_idx), dtype=np.int64)
+            desc_pos[device_idx] = np.arange(len(device_idx), dtype=np.int64)
+            self._desc_is_dram_by_block_size[block_size] = desc_is_dram
+            self._desc_pos_by_block_size[block_size] = desc_pos
+            blocks_data = [
+                (addr, length, 0) if is_dram else (addr, length, dev)
+                for (addr, length, dev), is_dram in zip(
+                    blocks_data, desc_is_dram, strict=True
+                )
+            ]
+            dram_blocks = [blocks_data[i] for i in dram_idx]
+            device_blocks = [blocks_data[i] for i in device_idx]
+            dram_descs = self.nixl_wrapper.get_xfer_descs(dram_blocks, "DRAM")
+            self._dram_src_handles_by_block_size[block_size] = (
+                self.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", dram_descs)
+            )
+            device_descs = self.nixl_wrapper.get_xfer_descs(
+                device_blocks, self.nixl_memory_type
+            )
+            return (
+                self.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", device_descs),
+                blocks_data,
             )
 
         descs = self.nixl_wrapper.get_xfer_descs(blocks_data, self.nixl_memory_type)
@@ -1709,6 +1786,9 @@ class NixlConnectorWorker:
             except queue.Empty:
                 break
 
+        with self._failed_recv_lock:
+            self._failed_recv_reported.difference_update(failed_recv_reqs)
+
         # Add failed requests to done_recving for scheduler tracking
         # (blocks are already marked invalid, scheduler will handle recompute)
         done_recving.update(failed_recv_reqs)
@@ -1725,10 +1805,17 @@ class NixlConnectorWorker:
 
         block_ids_for_blocksize_post_process = defaultdict(list)
         block_ids_for_heterogeneous_attn_post_process = list[list[int]]()
+        late_duplicates: list[str] = []
         for req_id in done_recving:
             # clean up metadata for completed requests
             meta = self._recving_metadata.pop(req_id, None)
-            assert meta is not None, f"{req_id} not found in recving_metadata list"
+            if meta is None:
+                logger.debug(
+                    "Skipping late duplicate completion for request %s",
+                    req_id,
+                )
+                late_duplicates.append(req_id)
+                continue
 
             # Skip KV sync and post-processing for failed requests
             if req_id in failed_recv_reqs:
@@ -1787,6 +1874,8 @@ class NixlConnectorWorker:
             del self._reqs_to_send[req_id]
             done_sending.add(req_id)
 
+        for req_id in late_duplicates:
+            done_recving.discard(req_id)
         return done_sending, done_recving
 
     def _get_new_notifs(self) -> set[str]:
@@ -1886,49 +1975,79 @@ class NixlConnectorWorker:
                         self.nixl_wrapper.release_xfer_handle(handle)
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
-                        continue
                     else:
                         self._log_failure(
                             failure_type="transfer_failed",
-                            msg="Marking blocks as invalid",
+                            msg="Deferring failure until all sibling READs "
+                            "are terminal",
                             req_id=req_id,
                             xfer_state=xfer_state,
                         )
-                        self._handle_failed_transfer(req_id, handle)
+                        self.nixl_wrapper.release_xfer_handle(handle)
+                        self.xfer_stats.record_failed_transfer()
+                        with self._failed_recv_lock:
+                            self._failed_recv_pending.add(req_id)
                 except Exception as e:
                     self._log_failure(
                         failure_type="transfer_exception",
-                        msg="Marking blocks as invalid",
+                        msg="Treating unpollable handle as terminal",
                         req_id=req_id,
                         error=e,
                     )
-                    self._handle_failed_transfer(req_id, handle)
+                    self.xfer_stats.record_failed_transfer()
+                    with self._failed_recv_lock:
+                        self._failed_recv_pending.add(req_id)
 
-            if not in_progress:
-                # Only report request as completed when all transfers are done.
-                done_req_ids.add(req_id)
+            with self._failed_recv_lock:
+                if in_progress:
+                    transfers[req_id] = in_progress
+                    continue
                 del transfers[req_id]
-            else:
-                transfers[req_id] = in_progress
+                failed = req_id in self._failed_recv_pending
+                self._failed_recv_pending.discard(req_id)
+            if failed:
+                self._report_failed_recv(req_id)
+                continue
+            done_req_ids.add(req_id)
+            self._send_pending_recv_notifs(req_id)
         return done_req_ids
 
-    def _handle_failed_transfer(self, req_id: str, handle: int | None):
-        """
-        Handle a failed transfer by marking all (logical) blocks as invalid and
-        recording the failure.
+    def _send_pending_recv_notifs(self, req_id: str) -> None:
+        for agent_name, notif_id in self._pending_recv_notifs.pop(req_id, []):
+            try:
+                self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
+            except Exception as e:
+                self._log_failure(
+                    failure_type="notification_failed",
+                    msg="P worker blocks will be freed after timeout.",
+                    req_id=req_id,
+                    error=e,
+                    remote_agent_name=agent_name,
+                )
+                self.xfer_stats.record_failed_notification()
 
-        Args:
-            req_id: The request ID.
-            handle: The transfer handle.
-        """
-        # Use .get() here as the metadata cleanup is handled by get_finished()
-        # TODO (NickLucche) handle failed transfer for HMA.
-        if (meta := self._recving_metadata.get(req_id)) and not self._is_hma_required:
-            self._invalid_block_ids.put(set(meta.local_block_ids[0]))
-        self._failed_recv_reqs.put(req_id)
+    def _handle_failed_transfer(self, req_id: str, handle: int | None):
+        """Handle setup failure without aborting already-posted siblings."""
         if handle is not None:
             self.nixl_wrapper.release_xfer_handle(handle)
         self.xfer_stats.record_failed_transfer()
+        with self._failed_recv_lock:
+            if self._recving_transfers.get(req_id):
+                self._failed_recv_pending.add(req_id)
+                return
+            self._failed_recv_pending.discard(req_id)
+        self._report_failed_recv(req_id)
+
+    def _report_failed_recv(self, req_id: str) -> None:
+        """Report failure once no transfer can still write request blocks."""
+        with self._failed_recv_lock:
+            if req_id in self._failed_recv_reported:
+                return
+            self._failed_recv_reported.add(req_id)
+        if (meta := self._recving_metadata.get(req_id)) and not self._is_hma_required:
+            self._invalid_block_ids.put(set(meta.local_block_ids[0]))
+        self._failed_recv_reqs.put(req_id)
+        self._pending_recv_notifs.pop(req_id, None)
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """
@@ -2085,14 +2204,15 @@ class NixlConnectorWorker:
                 spec.remote_rank
             ]
 
-            self._read_blocks(
+            if not self._read_blocks(
                 read_spec=spec,
                 request_id=req_id,
                 dst_engine_id=meta.remote.engine_id,
                 remote_request_id=meta.remote.request_id,
                 local_xfer_side_handle=local_xfer_side_handle,
                 remote_xfer_side_handle=remote_xfer_side_handle,
-            )
+            ):
+                return
 
         if self.use_mla and tp_ratio < 0 and read_specs:
             # ..but we still need to notify the other remote ranks that we
@@ -2111,7 +2231,7 @@ class NixlConnectorWorker:
         remote_request_id: str,
         local_xfer_side_handle: int,
         remote_xfer_side_handle: int,
-    ):
+    ) -> bool:
         """
         Post a READ point-to-point xfer request from a single local worker to
         a single remote worker.
@@ -2182,7 +2302,7 @@ class NixlConnectorWorker:
                     remote_agent_name=agent_name,
                 )
                 self.xfer_stats.record_failed_notification()
-            return
+            return True
 
         assert (
             len(remote_block_ids)
@@ -2217,6 +2337,18 @@ class NixlConnectorWorker:
         # Prepare transfer with Nixl.
         handle = None
         try:
+            if self._mixed_mem_types:
+                self._read_blocks_mixed(
+                    request_id=request_id,
+                    local_block_size_key=remote_info.remote_block_size,
+                    local_device_handle=local_xfer_side_handle,
+                    remote_xfer_side_handle=remote_xfer_side_handle,
+                    local_block_descs_ids=local_block_descs_ids,
+                    remote_block_descs_ids=remote_block_descs_ids,
+                    notif_agent=self._remote_agents[dst_engine_id][remote_rank],
+                    notif_id=notif_id,
+                )
+                return True
             handle = self.nixl_wrapper.make_prepped_xfer(
                 "READ",
                 local_xfer_side_handle,
@@ -2231,6 +2363,7 @@ class NixlConnectorWorker:
 
             # Use handle to check completion in future step().
             self._recving_transfers[request_id].append(handle)
+            return True
         except Exception as e:
             # mark all (logical) blocks for this request as invalid
             self._log_failure(
@@ -2242,6 +2375,58 @@ class NixlConnectorWorker:
                 remote_rank=remote_rank,
             )
             self._handle_failed_transfer(request_id, handle)
+            return False
+
+    def _read_blocks_mixed(
+        self,
+        request_id: str,
+        local_block_size_key: int,
+        local_device_handle: int,
+        remote_xfer_side_handle: int,
+        local_block_descs_ids: np.ndarray,
+        remote_block_descs_ids: np.ndarray,
+        notif_agent: str,
+        notif_id: bytes,
+    ) -> None:
+        """Split one logical READ into DRAM and device descriptor lists."""
+        desc_is_dram = self._desc_is_dram_by_block_size[local_block_size_key]
+        desc_pos = self._desc_pos_by_block_size[local_block_size_key]
+        dram_handle = self._dram_src_handles_by_block_size[local_block_size_key]
+        local_ids = np.asarray(local_block_descs_ids)
+        remote_ids = np.asarray(remote_block_descs_ids)
+        is_dram = desc_is_dram[local_ids]
+
+        handles: list[int] = []
+        try:
+            for type_mask, local_handle in (
+                (is_dram, dram_handle),
+                (~is_dram, local_device_handle),
+            ):
+                handles.append(
+                    self.nixl_wrapper.make_prepped_xfer(
+                        "READ",
+                        local_handle,
+                        desc_pos[local_ids[type_mask]],
+                        remote_xfer_side_handle,
+                        remote_ids[type_mask],
+                    )
+                )
+        except Exception:
+            for prepared in handles:
+                self.nixl_wrapper.release_xfer_handle(prepared)
+            raise
+
+        self._pending_recv_notifs.setdefault(request_id, []).append(
+            (notif_agent, notif_id)
+        )
+        for index, prepared in enumerate(handles):
+            try:
+                self.nixl_wrapper.transfer(prepared)
+            except Exception:
+                for unstarted in handles[index:]:
+                    self.nixl_wrapper.release_xfer_handle(unstarted)
+                raise
+            self._recving_transfers[request_id].append(prepared)
 
     def get_mapped_blocks(
         self, block_ids: np.ndarray, block_size_ratio: int
@@ -2458,26 +2643,47 @@ class NixlConnectorWorker:
         if not hasattr(self, "_handshake_initiation_executor"):
             # error happens during init, no need to shutdown
             return
-        self._handshake_initiation_executor.shutdown(wait=False)
-        for handles in self._recving_transfers.values():
-            for handle in handles:
-                self.nixl_wrapper.release_xfer_handle(handle)
+        self._handshake_initiation_executor.shutdown(wait=False, cancel_futures=True)
+        try:
+            for handles in self._recving_transfers.values():
+                for handle in handles:
+                    self.nixl_wrapper.release_xfer_handle(handle)
+        except Exception:
+            logger.exception("NIXL transfer-handle release failed at shutdown.")
         self._recving_transfers.clear()
-        for handle in self.src_xfer_handles_by_block_size.values():
-            self.nixl_wrapper.release_dlist_handle(handle)
-        self.src_xfer_handles_by_block_size.clear()
-        for handles in self.src_xfer_handles_by_tp_ratio.values():
-            for handle in handles:
+        try:
+            for handle in self.src_xfer_handles_by_block_size.values():
                 self.nixl_wrapper.release_dlist_handle(handle)
+            for handle in self._dram_src_handles_by_block_size.values():
+                self.nixl_wrapper.release_dlist_handle(handle)
+            for handles in self.src_xfer_handles_by_tp_ratio.values():
+                for handle in handles:
+                    self.nixl_wrapper.release_dlist_handle(handle)
+            for dst_xfer_side_handles in self.dst_xfer_side_handles.values():
+                for dst_xfer_side_handle in dst_xfer_side_handles.values():
+                    self.nixl_wrapper.release_dlist_handle(dst_xfer_side_handle)
+        except Exception:
+            logger.exception("NIXL dlist-handle release failed at shutdown.")
+        self.src_xfer_handles_by_block_size.clear()
+        self._dram_src_handles_by_block_size.clear()
         self.src_xfer_handles_by_tp_ratio.clear()
-        for dst_xfer_side_handles in self.dst_xfer_side_handles.values():
-            for dst_xfer_side_handle in dst_xfer_side_handles.values():
-                self.nixl_wrapper.release_dlist_handle(dst_xfer_side_handle)
         self.dst_xfer_side_handles.clear()
-        for remote_agents in self._remote_agents.values():
-            for agent_name in remote_agents.values():
-                self.nixl_wrapper.remove_remote_agent(agent_name)
+        self._desc_is_dram_by_block_size.clear()
+        self._desc_pos_by_block_size.clear()
+        self._pending_recv_notifs.clear()
+        self._failed_recv_pending.clear()
+        self._failed_recv_reported.clear()
+        try:
+            for remote_agents in self._remote_agents.values():
+                for agent_name in remote_agents.values():
+                    self.nixl_wrapper.remove_remote_agent(agent_name)
+        except Exception:
+            logger.exception("NIXL remote-agent cleanup failed at shutdown.")
         self._remote_agents.clear()
-        for desc in self._registered_descs:
-            self.nixl_wrapper.deregister_memory(desc)
-        self._registered_descs.clear()
+        try:
+            for desc in self._registered_descs:
+                self.nixl_wrapper.deregister_memory(desc)
+        finally:
+            self._registered_descs.clear()
+            self.device_kv_caches = {}
+            self.host_xfer_buffers = {}

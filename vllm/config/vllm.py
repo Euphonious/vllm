@@ -1116,6 +1116,73 @@ class VllmConfig:
             )
 
         if (
+            self.attention_config is not None
+            and self.attention_config.hisparse_config is not None
+        ):
+            if self.model_config is None or not hasattr(
+                self.model_config.hf_config, "index_topk"
+            ):
+                raise ValueError(
+                    "HiSparse is only supported for sparse-MLA/DSA models "
+                    "with index_topk."
+                )
+
+            from vllm.v1.attention.backends.mla.hisparse import (
+                HiSparseConfig,
+                uses_hisparse_python_fallback,
+            )
+
+            # Parse once during config construction so bad sizes fail before
+            # model weights or a large host pool are allocated.
+            HiSparseConfig.from_vllm_config(
+                self, self.model_config.hf_config.index_topk
+            )
+            if getattr(self.model_config.hf_config, "compress_ratios", None):
+                raise ValueError(
+                    "HiSparse does not support compressed DeepSeek-V4 caches."
+                )
+            if getattr(self.parallel_config, "use_ubatching", False):
+                raise ValueError(
+                    "HiSparse does not support DBO/ubatching because "
+                    "micro-batches would mutate the same hot-buffer rows."
+                )
+            if self.speculative_config is not None:
+                raise ValueError(
+                    "HiSparse does not support speculative decoding in this backport."
+                )
+            if (
+                self.kv_transfer_config is None
+                or not self.kv_transfer_config.is_kv_consumer
+            ):
+                logger.warning(
+                    "HiSparse is enabled without a kv_consumer connector. "
+                    "Local prefill remains correct but stages context from "
+                    "host memory and is substantially slower than GPU/NPU KV."
+                )
+            if self.kv_transfer_config is not None:
+                cross_layers = self.kv_transfer_config.kv_connector_extra_config.get(
+                    "enable_cross_layers_blocks", False
+                )
+                if str(cross_layers).lower() in ("1", "true", "yes"):
+                    raise ValueError(
+                        "HiSparse is incompatible with "
+                        "enable_cross_layers_blocks because host MLA and "
+                        "device indexer regions require separate tensors."
+                    )
+
+            # The PyTorch fallback performs CPU control flow and host/device
+            # copies. Unlike the native PR kernels it cannot be captured by a
+            # CUDA/ACL graph, so fail safe by selecting eager execution.
+            if uses_hisparse_python_fallback():
+                if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+                    logger.warning(
+                        "HiSparse native kernels are unavailable; using the "
+                        "correctness-first PyTorch fallback and disabling "
+                        "CUDA/ACL graph capture."
+                    )
+                self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+
+        if (
             self.compilation_config.cudagraph_mode.requires_piecewise_compilation()
             and self.compilation_config.mode != CompilationMode.VLLM_COMPILE
             and not envs.VLLM_USE_BREAKABLE_CUDAGRAPH

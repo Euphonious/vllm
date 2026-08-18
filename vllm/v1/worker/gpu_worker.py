@@ -1100,7 +1100,12 @@ class Worker(WorkerBase):
     def shutdown(self) -> None:
         # has_kv_transfer_group can be None during interpreter shutdown.
         if ensure_kv_transfer_shutdown is not None:
-            ensure_kv_transfer_shutdown()
+            try:
+                ensure_kv_transfer_shutdown()
+            except Exception:
+                logger.exception(
+                    "KV-transfer shutdown failed; continuing worker teardown."
+                )
         if self.profiler is not None:
             self.profiler.shutdown()
 
